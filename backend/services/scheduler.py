@@ -2,23 +2,14 @@ import asyncio
 import logging
 from typing import Optional
 from datetime import datetime, timezone
-from core.redis_utils import decode_hash
+from core.client_config import auto_start_enabled, pre_auth_window_hours
+from core.time_utils import parse_start_time
+from core.utils import parse_bool
 from services.shuffle import execute_grand_shuffle
 
 logger = logging.getLogger("uvicorn.error")
 
-
-def parse_start_time(start_time_str: str) -> float:
-    """Parse start_time string from ISO format or unix timestamp to epoch seconds."""
-    try:
-        return float(start_time_str)
-    except ValueError:
-        # Try ISO 8601 parsing
-        clean_str = start_time_str.strip().replace("Z", "+00:00")
-        dt = datetime.fromisoformat(clean_str)
-        if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
-        return dt.timestamp()
+__all__ = ["parse_start_time", "compute_drop_stage", "run_auto_start_scheduler"]
 
 
 def compute_drop_stage(client_config: dict, is_live: bool, now_ts: Optional[float] = None) -> dict:
@@ -27,10 +18,7 @@ def compute_drop_stage(client_config: dict, is_live: bool, now_ts: Optional[floa
         now_ts = datetime.now(timezone.utc).timestamp()
 
     start_time_val = client_config.get("start_time")
-    try:
-        pre_auth_hours = int(client_config.get("pre_auth_window_hours", 48))
-    except (ValueError, TypeError):
-        pre_auth_hours = 48
+    pre_auth_hours = pre_auth_window_hours(client_config)
 
     if is_live:
         return {
@@ -75,26 +63,30 @@ def compute_drop_stage(client_config: dict, is_live: bool, now_ts: Optional[floa
         }
 
 
-async def run_auto_start_scheduler(redis_client):
+async def run_auto_start_scheduler(redis_client, tenant_service, sync_interval_seconds: float = 60.0):
     """Background task running every 1 second to trigger scheduled drops."""
     print("⏰ AUTO-START DROP SCHEDULER STARTED", flush=True)
 
+    loop = asyncio.get_running_loop()
+    last_sync = 0.0
+
     while True:
         try:
-            raw_clients = await redis_client.smembers("registered_clients")
-            client_set = {c.decode("utf-8") if isinstance(c, bytes) else c for c in raw_clients}
+            if loop.time() - last_sync >= sync_interval_seconds:
+                await tenant_service.sync_active_clients()
+                last_sync = loop.time()
 
+            client_set = await tenant_service.active_client_ids()
             now_ts = datetime.now(timezone.utc).timestamp()
 
             for client_id in client_set:
                 is_live = await redis_client.get(f"event_active:{client_id}")
-                if is_live == "true":
+                if parse_bool(is_live, default=False):
                     continue
 
-                raw_cfg = await redis_client.hgetall(f"config:{client_id}")
-                cfg = decode_hash(raw_cfg)
+                cfg = await tenant_service.get_config(client_id) or {}
 
-                if cfg.get("auto_start", "false").lower() != "true":
+                if not auto_start_enabled(cfg):
                     continue
 
                 start_time_val = cfg.get("start_time")
@@ -105,7 +97,9 @@ async def run_auto_start_scheduler(redis_client):
                     target_ts = parse_start_time(start_time_val)
                     if now_ts >= target_ts:
                         print(f"🎯 AUTO-TRIGGERING GRAND SHUFFLE FOR CLIENT: {client_id}", flush=True)
-                        await execute_grand_shuffle(redis_client, client_id)
+                        await execute_grand_shuffle(
+                            redis_client, client_id, tenant_service=tenant_service
+                        )
                 except Exception as e:
                     logger.error(f"Failed to evaluate schedule for client {client_id}: {e}")
 

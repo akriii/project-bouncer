@@ -80,13 +80,22 @@ In the `backend/` directory, verify or create your `.env` file:
 ```env
 # backend/.env
 REDIS_URL=redis://redis:6379
+DATABASE_URL=postgresql+asyncpg://bouncer:bouncer@postgres:5432/bouncer
 SECRET_KEY=super_secret_jwt_key_bouncer_2026
 INTENT_SECRET_KEY=bouncer-shared-intent-secret-key-2026
+
+# Encrypts tenant signing secrets at rest. Generate with:
+#   python -c "from cryptography.fernet import Fernet; print(Fernet.generate_key().decode())"
+BOUNCER_ENCRYPTION_KEY=
 
 # Admin Dashboard Credentials
 ADMIN_USERNAME=admin
 ADMIN_PASSWORD=secure_admin_password_2026
 ADMIN_API_KEY=super_secure_admin_key_123
+
+# Local demo shortcuts: default_client, dev users, and Redis-only tenant
+# storage when DATABASE_URL is unset. Must be false in production.
+BOUNCER_DEMO_MODE=true
 ```
 
 In the `frontend/` directory, set the backend API endpoint:
@@ -107,6 +116,40 @@ The stack initializes:
 * **Nginx Reverse Proxy:** `http://localhost:8000` (load balancing 3 backend instances)
 * **Frontend UI:** `http://localhost:5173`
 * **Redis Engine:** `localhost:6379`
+* **Postgres:** `localhost:5432` (durable tenant registry; the `migrate` service applies Alembic migrations before the backend starts)
+
+### 4. Provision a Client (Durable Registry)
+
+Postgres/Supabase is the source of truth for clients, tiers, secrets and drop
+configuration. `config:{client_id}` is only a Redis projection.
+
+```bash
+# From backend/, against a reachable DATABASE_URL:
+python scripts/tenant_registry.py create-client \
+  --client-id org_flash_tix \
+  --name "Flash Tix" \
+  --tiers tier1_queue,tier3_lottery \
+  --redirect-url https://flash.example/checkout \
+  --process-rate 50
+
+# Or via the admin API:
+curl -X POST http://localhost:8000/admin/clients \
+  -H "Authorization: Bearer <admin_jwt>" \
+  -H "Content-Type: application/json" \
+  -d '{"client_id":"org_flash_tix","name":"Flash Tix","tiers":["tier1_queue"]}'
+```
+
+Operational tooling (run from `backend/`):
+
+| Command | Purpose |
+|---|---|
+| `python scripts/tenant_registry.py migrate` | Apply Alembic migrations |
+| `python scripts/tenant_registry.py seed-from-redis` | Copy legacy Redis tenants into Postgres |
+| `python scripts/tenant_registry.py rebuild-cache` | Rebuild `config:*` and `registered_clients` from Postgres after a Redis flush |
+| `python scripts/tenant_registry.py list` | List provisioned clients |
+
+Tenant signing secrets are Fernet-encrypted at rest. Rotation keeps the previous
+secret valid for 24 hours so in-flight intent tokens are not rejected mid-drop.
 
 ---
 
@@ -124,11 +167,8 @@ The stack initializes:
 3. You will be placed in the **Fast Queue (50 ops/sec)** and cleared with priority.
 
 ### 3. Tier 3 Holding Pool & Grand Shuffle
-1. Configure client drop in Redis:
-   ```bash
-   hset config:org_drop tier1_queue true tier3_lottery true secret_key my_tenant_secret
-   ```
-2. Users join with an `X-Intent-Token` and enter the **Holding Pool (Pending Lottery)**.
+1. Provision a client with Tier 1 + Tier 3 (see "Provision a Client" above) so it gets a tenant `secret_key`.
+2. Users join with an `X-Intent-Token` signed by the client's backend and enter the **Holding Pool (Pending Lottery)**.
 3. Open the **Admin Dashboard** at `http://localhost:5173/admin` and log in (`admin` / `secure_admin_password_2026`).
 4. Enter the `event_id` under the **Tier 3 Grand Shuffle** panel and click **Trigger Grand Shuffle** (or `POST /admin/events/{event_id}/go-live`).
 5. All holding pool members are randomized and piped into the live queue with instant WebSocket broadcast notifications.
@@ -138,10 +178,20 @@ The stack initializes:
 ## 🧪 Automated Testing & Verification
 
 ### Security & Route Unit Tests
-Run the comprehensive automated test suite (verifying redirect validation, bot signature blocks, trusted proxy evaluation, tenant ticket signing, and replay defense):
+Run the full database-free suite (redirect validation, bot signature blocks, trusted proxy evaluation, tenant ticket signing, replay defense, durable registry cache behavior, and admin provisioning):
 
 ```bash
-python backend/testing/test_security_and_routes.py
+cd backend
+python -m unittest discover -s tests -t .
+```
+
+### Postgres Integration Tests (opt-in)
+Uses a dedicated database because the suite creates and drops tables:
+
+```bash
+cd backend
+DATABASE_URL_TEST=postgresql+asyncpg://bouncer:bouncer@localhost:5432/bouncer_test \
+  python -m unittest tests.test_integration_postgres -v
 ```
 
 ### High-Concurrency Spike & Stress Tests
@@ -149,10 +199,10 @@ Simulate thousands of concurrent users hammering the queue:
 
 ```bash
 # Concurrent student simulation with WebSockets
-python backend/testing/load_test.py
+python backend/tests/load_test.py
 
 # 5,000-user thundering herd benchmark
-python backend/testing/stress_test.py
+python backend/tests/stress_test.py
 ```
 
 ### Frontend Code Quality

@@ -9,7 +9,8 @@ backend_dir = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(backend_dir))
 
 from core.config import SECRET_KEY, ADMIN_USERNAME
-from middleware.bot_protection import BotProtection, is_trusted_proxy
+from middleware.bot_protection import BotProtection, is_trusted_proxy, resolve_client_ip
+from services.tickets import TicketSigningError, publish_entry_ticket
 
 
 class TestSecurity(unittest.IsolatedAsyncioTestCase):
@@ -103,6 +104,46 @@ class TestSecurity(unittest.IsolatedAsyncioTestCase):
             await guard.verify_request(request_scraper, client_id="client_target")
 
         mock_redis.incr.assert_awaited_with("metrics:client_target:rejected_bots")
+
+    async def test_missing_fetch_metadata_is_rejected(self):
+        mock_redis = AsyncMock()
+        guard = BotProtection(redis_client=mock_redis)
+        request = MagicMock()
+        request.headers = {"user-agent": "Mozilla/5.0 Chrome/120.0.0.0"}
+        request.client = MagicMock(host="142.250.190.46")
+
+        with self.assertRaises(Exception) as ctx:
+            await guard.verify_request(request, client_id="client_target")
+        self.assertEqual(ctx.exception.status_code, 403)
+
+    def test_x_real_ip_only_trusted_from_internal_peer(self):
+        public_request = MagicMock()
+        public_request.client = MagicMock(host="8.8.8.8")
+        public_request.headers = {"x-real-ip": "1.2.3.4"}
+        self.assertEqual(resolve_client_ip(public_request), "8.8.8.8")
+
+        trusted_request = MagicMock()
+        trusted_request.client = MagicMock(host="172.18.0.2")
+        trusted_request.headers = {"x-real-ip": "1.2.3.4"}
+        self.assertEqual(resolve_client_ip(trusted_request), "1.2.3.4")
+
+        invalid_header = MagicMock()
+        invalid_header.client = MagicMock(host="172.18.0.2")
+        invalid_header.headers = {"x-real-ip": "not-an-ip"}
+        self.assertEqual(resolve_client_ip(invalid_header), "172.18.0.2")
+
+    async def test_ticket_signing_requires_tenant_secret(self):
+        mock_redis = AsyncMock()
+
+        async def hgetall(key):
+            if str(key).startswith("session:"):
+                return {"client_id": "org_no_secret", "lane": "auth_queue"}
+            return {}
+
+        mock_redis.hgetall = AsyncMock(side_effect=hgetall)
+        with self.assertRaises(TicketSigningError):
+            await publish_entry_ticket(mock_redis, "session-1")
+        mock_redis.setex.assert_not_called()
 
 
 if __name__ == "__main__":
