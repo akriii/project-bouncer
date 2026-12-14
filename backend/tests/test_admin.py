@@ -37,6 +37,7 @@ class TestAdmin(unittest.IsolatedAsyncioTestCase):
         mock_redis.publish = AsyncMock()
         mock_redis.set = AsyncMock()
         mock_redis.delete = AsyncMock()
+        mock_redis.get = AsyncMock(return_value="false")
 
         configs = {
             "client_alpha": {"tier1_queue": "true", "redirect_url": "https://alpha.com"},
@@ -111,6 +112,9 @@ class TestAdmin(unittest.IsolatedAsyncioTestCase):
         mock_redis.publish = AsyncMock()
         mock_redis.set = AsyncMock()
         mock_redis.setex = AsyncMock()
+        mock_redis.get = AsyncMock(return_value="false")
+        mock_redis.delete = AsyncMock()
+        mock_redis.incr = AsyncMock()
 
         sessions = {
             "user-queue": {"client_id": "org_queue"},
@@ -145,7 +149,10 @@ class TestAdmin(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.json()["users_queued"], 1)
         self.assertEqual(res.json()["users_released"], 1)
-        self.assertEqual(mock_pipeline.rpush.call_args[0], ("auth_queue", "user-queue"))
+        self.assertEqual(
+            mock_pipeline.rpush.call_args[0],
+            ("queue:org_queue:auth_queue", "user-queue"),
+        )
         ticket_body = json.loads(mock_redis.setex.await_args.args[2])
         ticket = jwt.decode(ticket_body["entry_ticket"], "direct-secret", algorithms=["HS256"])
         self.assertEqual(ticket["client_id"], "org_direct")

@@ -53,6 +53,7 @@ class TestClientDashboard(unittest.IsolatedAsyncioTestCase):
         mock_redis.sadd = AsyncMock()
         mock_redis.delete = AsyncMock()
         mock_redis.get = AsyncMock(return_value="false")
+        mock_redis.incr = AsyncMock(return_value=1)
         mock_redis.scard = AsyncMock(return_value=15)
         mock_redis.llen = AsyncMock(return_value=8)
         mock_pipeline = MagicMock()
@@ -139,6 +140,50 @@ class TestClientDashboard(unittest.IsolatedAsyncioTestCase):
         # 3. Invalid: 0 hours (< 1 hour) fails validation
         res_under = tc.put("/client/config", json={"pre_auth_window_hours": 0}, headers=headers)
         self.assertEqual(res_under.status_code, 422)
+
+
+    async def test_client_login_rejects_tenant_without_secret(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from routers import client
+
+        app = FastAPI()
+        app.include_router(client.router)
+        mock_redis = AsyncMock()
+        mock_redis.hgetall = AsyncMock(return_value={"tier1_queue": "true"})
+        mock_redis.incr = AsyncMock(return_value=1)
+        app.state.redis = mock_redis
+
+        tc = TestClient(app)
+        res = tc.post("/client/login", json={"client_id": "org_no_secret", "secret_key": "anything"})
+        self.assertEqual(res.status_code, 401)
+
+    async def test_config_update_validates_inputs(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from routers import client
+
+        app = FastAPI()
+        app.include_router(client.router)
+        mock_redis = AsyncMock()
+        mock_redis.hgetall = AsyncMock(return_value={"tier1_queue": "true", "secret_key": "sec"})
+        mock_redis.hset = AsyncMock()
+        mock_redis.sadd = AsyncMock()
+        mock_redis.get = AsyncMock(return_value="false")
+        app.state.redis = mock_redis
+
+        token = jwt.encode({"sub": "org_cfg", "client_id": "org_cfg", "type": "client"}, SECRET_KEY, algorithm="HS256")
+        headers = {"Authorization": f"Bearer {token}"}
+        tc = TestClient(app)
+
+        bad_url = tc.put("/client/config", json={"redirect_url": "javascript:alert(1)"}, headers=headers)
+        self.assertEqual(bad_url.status_code, 422)
+
+        bad_rate = tc.put("/client/config", json={"process_rate": 0}, headers=headers)
+        self.assertEqual(bad_rate.status_code, 422)
+
+        bad_start = tc.put("/client/config", json={"start_time": "not-a-time"}, headers=headers)
+        self.assertEqual(bad_start.status_code, 422)
 
 
 if __name__ == "__main__":

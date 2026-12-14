@@ -1,4 +1,5 @@
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+from core.config import VALID_LANES
 from core.redis_utils import decode_hash
 from services.connection_manager import manager
 
@@ -11,6 +12,11 @@ async def waiting_room_ws(websocket: WebSocket, lane: str, session_id: str):
     raw_session = await manager.redis.hgetall(f"session:{session_id}")
     session_info = decode_hash(raw_session)
     client_id = session_info.get("client_id") or "default_client"
+
+    # Reject unknown/expired sessions and lane spoofing before accepting.
+    if not session_info or lane not in VALID_LANES or session_info.get("lane") != lane:
+        await websocket.close(code=1008)
+        return
 
     await manager.connect(session_id, websocket, lane, client_id=client_id)
     print(f"🔌 WEBSOCKET CONNECTED FOR: {session_id} (client: {client_id}, lane: {lane})", flush=True)

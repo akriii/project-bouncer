@@ -7,7 +7,7 @@ import jwt
 backend_dir = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(backend_dir))
 
-from core.config import SECRET_KEY, INTENT_SECRET_KEY
+from core.config import SECRET_KEY
 from routers.queue import is_safe_return_url
 
 
@@ -79,8 +79,9 @@ class TestQueue(unittest.IsolatedAsyncioTestCase):
         app = FastAPI()
         app.include_router(queue.router)
         mock_redis = AsyncMock()
-        # Mock Tier 3 subscription config
-        mock_redis.hgetall = AsyncMock(return_value={"tier3_lottery": "true"})
+        # Mock Tier 3 subscription config. Intent tokens are signed with the
+        # tenant's own secret, never a global shared key.
+        mock_redis.hgetall = AsyncMock(return_value={"tier3_lottery": "true", "secret_key": "tenant-intent-secret"})
         mock_redis.get = AsyncMock(return_value="false") # Event not live yet
         # First time JTI is fresh -> True. Second time -> False (already seen)
         mock_redis.set = AsyncMock(side_effect=[True, False])
@@ -98,7 +99,7 @@ class TestQueue(unittest.IsolatedAsyncioTestCase):
             "event_id": "drop_123",
             "jti": "unique-nonce-1"
         }
-        token = jwt.encode(payload, INTENT_SECRET_KEY, algorithm="HS256")
+        token = jwt.encode(payload, "tenant-intent-secret", algorithm="HS256")
 
         # First request succeeds
         res1 = client.post(
@@ -150,7 +151,7 @@ class TestQueue(unittest.IsolatedAsyncioTestCase):
 
         client_app = TestClient(app)
 
-        app.state.redis = make_redis({"tier1_queue": "true"})
+        app.state.redis = make_redis({"tier1_queue": "true", "secret_key": "org-mix-secret"})
         queued = client_app.post("/join", json={
             "client_id": "org_mix",
             "return_to": "http://localhost:8001/checkout",
@@ -183,6 +184,80 @@ class TestQueue(unittest.IsolatedAsyncioTestCase):
         })
         self.assertEqual(missing.status_code, 403)
         self.assertIn("no active subscription tiers", missing.json()["detail"])
+
+
+    async def test_intent_token_requires_tenant_binding_and_nonce(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from routers import queue
+
+        app = FastAPI()
+        app.include_router(queue.router)
+        mock_redis = AsyncMock()
+        mock_redis.hgetall = AsyncMock(
+            return_value={"tier3_lottery": "true", "secret_key": "tenant-intent-secret"}
+        )
+        mock_redis.get = AsyncMock(return_value="false")
+        mock_redis.set = AsyncMock(return_value=True)
+        mock_redis.sadd = AsyncMock()
+        mock_redis.hset = AsyncMock()
+        mock_redis.expire = AsyncMock()
+        app.state.redis = mock_redis
+        client = TestClient(app)
+
+        invalid_payloads = [
+            # Missing client_id claim: must not be accepted for any tenant.
+            {"type": "pre_cart_intent", "event_id": "drop_123", "jti": "nonce-a"},
+            # Missing single-use nonce.
+            {"type": "pre_cart_intent", "client_id": "org_flash_tix", "event_id": "drop_123"},
+            # Wrong tenant.
+            {"type": "pre_cart_intent", "client_id": "other_client", "event_id": "drop_123", "jti": "nonce-b"},
+        ]
+
+        for payload in invalid_payloads:
+            token = jwt.encode(payload, "tenant-intent-secret", algorithm="HS256")
+            res = client.post(
+                "/join",
+                json={"client_id": "org_flash_tix", "return_to": "http://localhost:8001/checkout"},
+                headers={"X-Intent-Token": token},
+            )
+            self.assertEqual(res.status_code, 403, payload)
+
+    async def test_intent_token_signed_with_global_key_is_rejected(self):
+        from fastapi import FastAPI
+        from fastapi.testclient import TestClient
+        from routers import queue
+
+        app = FastAPI()
+        app.include_router(queue.router)
+        mock_redis = AsyncMock()
+        mock_redis.hgetall = AsyncMock(
+            return_value={"tier3_lottery": "true", "secret_key": "tenant-intent-secret"}
+        )
+        mock_redis.get = AsyncMock(return_value="false")
+        mock_redis.set = AsyncMock(return_value=True)
+        mock_redis.sadd = AsyncMock()
+        mock_redis.hset = AsyncMock()
+        mock_redis.expire = AsyncMock()
+        app.state.redis = mock_redis
+        client = TestClient(app)
+
+        token = jwt.encode(
+            {
+                "type": "pre_cart_intent",
+                "client_id": "org_flash_tix",
+                "event_id": "drop_123",
+                "jti": "forged-nonce",
+            },
+            SECRET_KEY,
+            algorithm="HS256",
+        )
+        res = client.post(
+            "/join",
+            json={"client_id": "org_flash_tix", "return_to": "http://localhost:8001/checkout"},
+            headers={"X-Intent-Token": token},
+        )
+        self.assertEqual(res.status_code, 403)
 
 
 if __name__ == "__main__":

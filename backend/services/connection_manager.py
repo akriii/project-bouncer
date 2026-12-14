@@ -1,3 +1,4 @@
+import asyncio
 import json
 import logging
 from fastapi import WebSocket
@@ -40,64 +41,79 @@ class ConnectionManager:
             logger.warning(f"Failed to remove active session from Redis: {e}")
 
     async def listen_to_redis(self):
-        pubsub = self.redis.pubsub()
-        await pubsub.subscribe("bouncer_channel")
+        """Fan out Redis pub/sub messages to connected WebSockets.
 
-        async for message in pubsub.listen():
-            if message["type"] == "message":
-                try:
-                    data = json.loads(message["data"])
-                except Exception:
-                    continue
-
-                msg_type = data.get("type")
-                target_session = data.get("session_id")
-
-                # Direct session message (e.g. clearance ticket)
-                if target_session and target_session in self.active_connections:
-                    ws = self.active_connections[target_session]["ws"]
+        Reconnects with a short backoff because a dropped pub/sub connection
+        would otherwise silently stop all queue position updates.
+        """
+        while True:
+            try:
+                pubsub = self.redis.pubsub()
+                await pubsub.subscribe("bouncer_channel")
+                async for message in pubsub.listen():
+                    if message.get("type") != "message":
+                        continue
                     try:
-                        await ws.send_json(data)
+                        data = json.loads(message["data"])
                     except Exception:
-                        await self.disconnect(target_session)
+                        logger.warning("Ignoring malformed pub/sub payload")
+                        continue
+                    await self._dispatch(data)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.error("Redis pub/sub listener error; reconnecting in 1s: %s", exc)
+                await asyncio.sleep(1)
 
-                # Queue progress broadcast: decrement position for waiting users in the matching client & lane
-                elif msg_type == "queue_progress":
-                    msg_client = data.get("client_id")
-                    lane = data.get("lane")
-                    progress = data.get("cleared_count", 1)
-                    stale_sessions = []
-                    for s_id, conn in list(self.active_connections.items()):
-                        if conn.get("lane") == lane:
-                            if not msg_client or conn.get("client_id") == msg_client:
-                                try:
-                                    await conn["ws"].send_json({
-                                        "status": "waiting",
-                                        "progress": progress,
-                                    })
-                                except Exception:
-                                    stale_sessions.append(s_id)
-                    for s_id in stale_sessions:
-                        await self.disconnect(s_id)
+    async def _dispatch(self, data: dict):
+        msg_type = data.get("type")
+        target_session = data.get("session_id")
 
-                # Event live notification for holding pool users
-                elif msg_type == "event_live":
-                    msg_client = data.get("client_id")
-                    event_id = data.get("event_id") or msg_client
-                    stale_sessions = []
-                    for s_id, conn in list(self.active_connections.items()):
-                        if conn.get("lane") == "holding_pool":
-                            if not msg_client or conn.get("client_id") == msg_client:
-                                try:
-                                    await conn["ws"].send_json({
-                                        "status": "waiting",
-                                        "message": f"Event {event_id} is now live! Entering queue...",
-                                        "lane": "auth_queue",
-                                    })
-                                except Exception:
-                                    stale_sessions.append(s_id)
-                    for s_id in stale_sessions:
-                        await self.disconnect(s_id)
+        # Direct session message (e.g. clearance ticket)
+        if target_session and target_session in self.active_connections:
+            ws = self.active_connections[target_session]["ws"]
+            try:
+                await ws.send_json(data)
+            except Exception:
+                await self.disconnect(target_session)
+
+        # Queue progress broadcast: decrement position for waiting users in the matching client & lane
+        elif msg_type == "queue_progress":
+            msg_client = data.get("client_id")
+            lane = data.get("lane")
+            progress = data.get("cleared_count", 1)
+            stale_sessions = []
+            for s_id, conn in list(self.active_connections.items()):
+                if conn.get("lane") == lane:
+                    if not msg_client or conn.get("client_id") == msg_client:
+                        try:
+                            await conn["ws"].send_json({
+                                "status": "waiting",
+                                "progress": progress,
+                            })
+                        except Exception:
+                            stale_sessions.append(s_id)
+            for s_id in stale_sessions:
+                await self.disconnect(s_id)
+
+        # Event live notification for holding pool users
+        elif msg_type == "event_live":
+            msg_client = data.get("client_id")
+            event_id = data.get("event_id") or msg_client
+            stale_sessions = []
+            for s_id, conn in list(self.active_connections.items()):
+                if conn.get("lane") == "holding_pool":
+                    if not msg_client or conn.get("client_id") == msg_client:
+                        try:
+                            await conn["ws"].send_json({
+                                "status": "waiting",
+                                "message": f"Event {event_id} is now live! Entering queue...",
+                                "lane": "auth_queue",
+                            })
+                        except Exception:
+                            stale_sessions.append(s_id)
+            for s_id in stale_sessions:
+                await self.disconnect(s_id)
 
 
 manager = ConnectionManager()

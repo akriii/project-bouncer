@@ -4,3 +4,7 @@ redis
 pyjwt
 pydantic
 python-dotenv
+sqlalchemy[asyncio]>=2.0
+asyncpg
+alembic
+cryptography

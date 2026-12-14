@@ -3,16 +3,20 @@ from datetime import datetime, timedelta, timezone
 from fastapi import APIRouter, Request, HTTPException
 import jwt
 
-from core.config import SECRET_KEY, DEV_USERS
-from core.redis_utils import decode_hash
+from core.config import SECRET_KEY, DEV_USERS, demo_mode_enabled
+from core.client_config import is_suspended, pre_auth_window_hours
 from core.tiers import resolve_tiers
 from core.schemas import LoginRequest
 from services.scheduler import parse_start_time
+from services.tenant_context import get_tenant_service
 
 router = APIRouter()
 
 
 def verify_credentials(student_id: str, password: str) -> bool:
+    # The hard-coded DEV_USERS account is a local-demo convenience only.
+    if not demo_mode_enabled():
+        return False
     expected = DEV_USERS.get(student_id)
     return expected is not None and secrets.compare_digest(expected, password)
 
@@ -23,9 +27,14 @@ async def pre_warm_login(login_req: LoginRequest, request: Request):
         raise HTTPException(status_code=401, detail="Invalid credentials")
     
     client_id = login_req.client_id or "default_client"
-    redis = request.app.state.redis
-    raw_cfg = await redis.hgetall(f"config:{client_id}")
-    cfg = decode_hash(raw_cfg)
+    tenant_service = get_tenant_service(request)
+    cfg = await tenant_service.get_config(client_id) or {}
+
+    if not cfg and client_id != "default_client":
+        raise HTTPException(status_code=404, detail="Invalid or unregistered client_id")
+    if is_suspended(cfg):
+        raise HTTPException(status_code=403, detail="This client's drop is currently suspended.")
+
     tiers = resolve_tiers(client_id, cfg)
 
     # If client subscribed to Tier 1, enforce pre-auth collection window
@@ -34,7 +43,7 @@ async def pre_warm_login(login_req: LoginRequest, request: Request):
         if start_time_val:
             try:
                 start_ts = parse_start_time(start_time_val)
-                pre_auth_hours = int(cfg.get("pre_auth_window_hours", 48))
+                pre_auth_hours = pre_auth_window_hours(cfg)
                 window_opens_ts = start_ts - (pre_auth_hours * 3600)
                 now_ts = datetime.now(timezone.utc).timestamp()
 

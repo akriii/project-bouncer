@@ -1,72 +1,94 @@
 import asyncio
 import json
 import logging
-from core.redis_utils import decode_hash
-from core.tiers import resolve_tiers
-from services.tickets import publish_entry_ticket
+
+from core.client_config import is_suspended, process_rate
+from core.tiers import has_tier, resolve_tiers
+from services.tickets import TicketSigningError, publish_entry_ticket
 
 logger = logging.getLogger("uvicorn.error")
 
+TICK_SECONDS = 0.05
+MAX_POPS_PER_TICK = 2_000
 
-async def run_multi_tenant_dispatcher(redis_client):
-    """Dynamic multi-tenant queue dispatcher:
 
-    Pops users from isolated per-client queues:
+async def run_multi_tenant_dispatcher(tenant_service):
+    """Dynamic multi-tenant queue dispatcher.
+
+    Pops users from isolated per-client queues at the tenant's configured
+    ``process_rate`` (users/second):
+
       - queue:{client_id}:fast_lane
       - queue:{client_id}:auth_queue
-    Increments metrics:{client_id}:admitted_users and emits scoped progress broadcasts.
+
+    Increments metrics:{client_id}:admitted_users and emits scoped progress
+    broadcasts. Legacy unpartitioned queues are intentionally no longer drained.
+    Config is read through the tenant registry, so Postgres is only touched on a
+    cache miss.
     """
     print("🚀 MULTI-TENANT QUEUE DISPATCHER STARTED", flush=True)
 
+    redis_client = tenant_service.redis
+
     while True:
         try:
-            raw_clients = await redis_client.smembers("registered_clients")
-            client_set = {c.decode("utf-8") if isinstance(c, bytes) else c for c in raw_clients}
-            client_set.add("default_client")
+            client_set = await tenant_service.active_client_ids()
 
             for client_id in client_set:
-                raw_cfg = await redis_client.hgetall(f"config:{client_id}")
-                cfg = decode_hash(raw_cfg)
-                tiers = resolve_tiers(client_id, cfg)
-
-                if "tier1_queue" not in tiers:
+                cfg = await tenant_service.get_config(client_id) or {}
+                if is_suspended(cfg):
                     continue
 
-                try:
-                    process_rate = float(cfg.get("process_rate", 20.0))
-                except (ValueError, TypeError):
-                    process_rate = 20.0
+                tiers = resolve_tiers(client_id, cfg)
+
+                if not has_tier(tiers, "tier1_queue"):
+                    continue
+
+                # Convert users/second into a per-tick budget. At the default
+                # 20/sec this pops one user per lane per 50ms tick.
+                budget = max(1, int(process_rate(cfg) * TICK_SECONDS))
+                budget = min(budget, MAX_POPS_PER_TICK)
 
                 # Fast lane takes priority over standard auth queue
                 for lane in ("fast_lane", "auth_queue"):
                     queue_key = f"queue:{client_id}:{lane}"
-                    next_user = await redis_client.lpop(queue_key)
+                    popped = []
 
-                    if next_user:
+                    for _ in range(budget):
+                        next_user = await redis_client.lpop(queue_key)
+                        if not next_user:
+                            break
+
                         session_id = next_user.decode("utf-8") if isinstance(next_user, bytes) else next_user
-                        await publish_entry_ticket(redis_client, session_id)
-                        await redis_client.incr(f"metrics:{client_id}:admitted_users")
+                        try:
+                            await publish_entry_ticket(redis_client, session_id, tenant_service)
+                        except TicketSigningError as exc:
+                            # Do not lose the shopper: put them back at the head
+                            # of their lane and stop draining this lane for now.
+                            logger.error(
+                                "Ticket signing failed for %s in %s; requeueing: %s",
+                                session_id,
+                                queue_key,
+                                exc,
+                            )
+                            await redis_client.lpush(queue_key, session_id)
+                            break
 
-                        progress_broadcast = json.dumps({
-                            "type": "queue_progress",
-                            "client_id": client_id,
-                            "lane": lane,
-                            "cleared_count": 1,
-                        })
-                        await redis_client.publish("bouncer_channel", progress_broadcast)
+                        popped.append(session_id)
 
-            # Drain legacy unpartitioned queues if anything lands there
-            for legacy_lane in ("fast_lane", "auth_queue"):
-                legacy_user = await redis_client.lpop(legacy_lane)
-                if legacy_user:
-                    s_id = legacy_user.decode("utf-8") if isinstance(legacy_user, bytes) else legacy_user
-                    await publish_entry_ticket(redis_client, s_id)
-                    await redis_client.publish(
-                        "bouncer_channel",
-                        json.dumps({"type": "queue_progress", "lane": legacy_lane, "cleared_count": 1}),
-                    )
+                    if popped:
+                        await redis_client.incr(f"metrics:{client_id}:admitted_users", len(popped))
+                        await redis_client.publish(
+                            "bouncer_channel",
+                            json.dumps({
+                                "type": "queue_progress",
+                                "client_id": client_id,
+                                "lane": lane,
+                                "cleared_count": len(popped),
+                            }),
+                        )
 
         except Exception as e:
             logger.error(f"Multi-tenant dispatcher error: {e}")
 
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(TICK_SECONDS)

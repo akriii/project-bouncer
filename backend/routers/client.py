@@ -1,43 +1,68 @@
 import secrets
 from datetime import datetime, timedelta, timezone
-from typing import Optional
 from fastapi import APIRouter, Depends, Request, HTTPException
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 import jwt
 
 from core.config import SECRET_KEY, VALID_LANES
-from core.redis_utils import decode_hash
+from core.client_config import (
+    auto_start_enabled,
+    client_login_secret,
+    is_suspended,
+    pre_auth_window_hours,
+    process_rate,
+)
+from core.crypto import secret_prefix
 from core.tiers import resolve_tiers, TIER_FLAGS
+from core.utils import parse_bool
 from core.schemas import ClientLoginRequest, ClientConfigUpdateRequest
-from services.shuffle import execute_grand_shuffle
+from middleware.bot_protection import resolve_client_ip
+from middleware.rate_limit import enforce_login_rate_limit
 from services.scheduler import compute_drop_stage
+from services.shuffle import execute_grand_shuffle
+from services.tenant_context import get_tenant_service
 
 router = APIRouter(prefix="/client")
 security = HTTPBearer()
 
 
-async def require_client(credentials: HTTPAuthorizationCredentials = Depends(security)) -> dict:
+async def require_client(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+) -> dict:
     try:
         payload = jwt.decode(credentials.credentials, SECRET_KEY, algorithms=["HS256"])
         if payload.get("type") != "client" or not payload.get("client_id"):
             raise HTTPException(status_code=403, detail="Forbidden: Client credentials required")
-        return payload
     except jwt.PyJWTError:
         raise HTTPException(status_code=401, detail="Invalid or expired client session")
+
+    # Suspension takes effect immediately for dashboard calls as well as /join.
+    cfg = await get_tenant_service(request).get_config(payload["client_id"])
+    if cfg is None:
+        raise HTTPException(status_code=403, detail="Client not found")
+    if is_suspended(cfg):
+        raise HTTPException(status_code=403, detail="Client account is suspended")
+
+    return payload
 
 
 @router.post("/login")
 async def client_login(req: ClientLoginRequest, request: Request):
-    redis = request.app.state.redis
-    raw_cfg = await redis.hgetall(f"config:{req.client_id}")
+    tenant_service = get_tenant_service(request)
+    await enforce_login_rate_limit(request.app.state.redis, request, scope="client")
 
-    if not raw_cfg and req.client_id != "default_client":
+    cfg = await tenant_service.get_config(req.client_id)
+    if cfg is None and req.client_id != "default_client":
         raise HTTPException(status_code=404, detail="Client not found")
+    cfg = cfg or {}
 
-    cfg = decode_hash(raw_cfg)
-    expected_secret = cfg.get("secret_key") or SECRET_KEY
+    if is_suspended(cfg):
+        raise HTTPException(status_code=403, detail="Client account is suspended")
 
-    if not secrets.compare_digest(req.secret_key, expected_secret):
+    expected_secret = client_login_secret(cfg, req.client_id)
+
+    if not expected_secret or not secrets.compare_digest(req.secret_key, expected_secret):
         raise HTTPException(status_code=401, detail="Invalid client secret key")
 
     payload = {
@@ -55,11 +80,10 @@ async def client_login(req: ClientLoginRequest, request: Request):
 @router.get("/config")
 async def get_client_config(request: Request, client_data: dict = Depends(require_client)):
     client_id = client_data["client_id"]
-    redis = request.app.state.redis
+    tenant_service = get_tenant_service(request)
 
-    raw_cfg = await redis.hgetall(f"config:{client_id}")
-    cfg = decode_hash(raw_cfg)
-    is_live = (await redis.get(f"event_active:{client_id}")) == "true"
+    cfg = await tenant_service.get_config(client_id) or {}
+    is_live = parse_bool(await request.app.state.redis.get(f"event_active:{client_id}"), default=False)
     tiers = resolve_tiers(client_id, cfg)
     stage_info = compute_drop_stage(cfg, is_live)
 
@@ -68,14 +92,15 @@ async def get_client_config(request: Request, client_data: dict = Depends(requir
         "redirect_url": cfg.get("redirect_url", "http://localhost:8001/checkout"),
         "allowed_origins": cfg.get("allowed_origins", ""),
         "start_time": cfg.get("start_time", ""),
-        "auto_start": cfg.get("auto_start", "false").lower() == "true",
-        "process_rate": float(cfg.get("process_rate", 20.0)),
-        "pre_auth_window_hours": stage_info["pre_auth_window_hours"],
+        "auto_start": auto_start_enabled(cfg),
+        "process_rate": process_rate(cfg),
+        "pre_auth_window_hours": pre_auth_window_hours(cfg, stage_info["pre_auth_window_hours"]),
         "pre_auth_opens_at": stage_info["pre_auth_opens_at"],
         "drop_stage": stage_info["stage"],
         "is_live": is_live,
+        "status": cfg.get("status", "active"),
         "tiers": tiers,
-        "tier_flags": {f: cfg.get(f, "false").lower() == "true" for f in TIER_FLAGS},
+        "tier_flags": {f: parse_bool(cfg.get(f), default=False) for f in TIER_FLAGS},
     }
 
 
@@ -86,34 +111,60 @@ async def update_client_config(
     client_data: dict = Depends(require_client),
 ):
     client_id = client_data["client_id"]
-    redis = request.app.state.redis
+    tenant_service = get_tenant_service(request)
 
-    mapping = {}
-    if update_data.redirect_url is not None:
-        mapping["redirect_url"] = update_data.redirect_url
-    if update_data.allowed_origins is not None:
-        mapping["allowed_origins"] = update_data.allowed_origins
-    if update_data.start_time is not None:
-        mapping["start_time"] = update_data.start_time
-    if update_data.auto_start is not None:
-        mapping["auto_start"] = "true" if update_data.auto_start else "false"
-    if update_data.process_rate is not None:
-        mapping["process_rate"] = str(update_data.process_rate)
-    if update_data.pre_auth_window_hours is not None:
-        mapping["pre_auth_window_hours"] = str(update_data.pre_auth_window_hours)
+    fields = {
+        key: value
+        for key, value in update_data.model_dump(exclude_unset=True).items()
+        if value is not None
+    }
 
-    if mapping:
-        await redis.hset(f"config:{client_id}", mapping=mapping)
-        await redis.sadd("registered_clients", client_id)
+    try:
+        await tenant_service.update_drop(
+            client_id,
+            fields,
+            actor_type="client",
+            actor_id=client_id,
+            ip=resolve_client_ip(request),
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc))
 
-    return await get_client_config(request, client_data)
+    return await get_client_config(request, {"client_id": client_id})
+
+
+@router.get("/credentials")
+async def get_client_credentials(request: Request, client_data: dict = Depends(require_client)):
+    client_id = client_data["client_id"]
+    cfg = await get_tenant_service(request).get_config(client_id) or {}
+
+    secret = cfg.get("secret_key") or ""
+    if not secret:
+        raise HTTPException(status_code=404, detail="No signing secret is configured for this client")
+
+    return {
+        "client_id": client_id,
+        "secret_key": secret,
+        "key_prefix": secret_prefix(secret),
+        "rotated_at": cfg.get("rotated_at", ""),
+        "previous_valid_until": cfg.get("previous_secret_valid_until", ""),
+    }
 
 
 @router.post("/go-live")
 async def trigger_client_go_live(request: Request, client_data: dict = Depends(require_client)):
     client_id = client_data["client_id"]
-    redis = request.app.state.redis
-    result = await execute_grand_shuffle(redis, client_id)
+    tenant_service = get_tenant_service(request)
+    result = await execute_grand_shuffle(
+        request.app.state.redis, client_id, tenant_service=tenant_service
+    )
+    await tenant_service.record_go_live(
+        client_id,
+        actor_type="client",
+        actor_id=client_id,
+        ip=resolve_client_ip(request),
+        result=result,
+    )
     return result
 
 
@@ -137,10 +188,10 @@ async def emergency_client_flush(lane: str, request: Request, client_data: dict 
 async def get_client_metrics(request: Request, client_data: dict = Depends(require_client)):
     client_id = client_data["client_id"]
     redis = request.app.state.redis
+    tenant_service = get_tenant_service(request)
 
-    raw_cfg = await redis.hgetall(f"config:{client_id}")
-    cfg = decode_hash(raw_cfg)
-    is_live = (await redis.get(f"event_active:{client_id}")) == "true"
+    cfg = await tenant_service.get_config(client_id) or {}
+    is_live = parse_bool(await redis.get(f"event_active:{client_id}"), default=False)
     stage_info = compute_drop_stage(cfg, is_live)
 
     holding_pool_count = await redis.scard(f"lottery_pool:{client_id}")

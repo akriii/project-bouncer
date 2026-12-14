@@ -33,6 +33,7 @@ class TestAuth(unittest.IsolatedAsyncioTestCase):
             "pre_auth_window_hours": "2"
         })
         app.state.redis = mock_redis
+        mock_redis.incr = AsyncMock(return_value=1)
 
         tc = TestClient(app)
 
@@ -73,10 +74,11 @@ class TestAuth(unittest.IsolatedAsyncioTestCase):
         mock_redis.sadd = AsyncMock()
 
         async def hgetall(key):
-            return {"tier1_queue": "true"}
+            return {"tier1_queue": "true", "secret_key": "client-secret"}
 
         mock_redis.hgetall = AsyncMock(side_effect=hgetall)
         app.state.redis = mock_redis
+        mock_redis.incr = AsyncMock(return_value=1)
         tc = TestClient(app)
 
         # Fast pass token issued specifically for client_alpha
