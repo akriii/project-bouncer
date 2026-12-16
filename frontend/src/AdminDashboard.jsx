@@ -15,6 +15,7 @@ export default function AdminDashboard() {
   const [loading, setLoading] = useState(true);
   const [actionMessage, setActionMessage] = useState("");
   const [eventIdInput, setEventIdInput] = useState("");
+  const [clientIdInput, setClientIdInput] = useState("");
 
   const handleLogin = async (e) => {
     e.preventDefault();
@@ -92,10 +93,19 @@ export default function AdminDashboard() {
 
   const triggerGoLive = async (e) => {
     e.preventDefault();
-    if (!eventIdInput.trim()) return;
+    if (!clientIdInput.trim()) return;
+
+    const clientId = encodeURIComponent(clientIdInput.trim());
+    const eventId = eventIdInput.trim();
+    // Go-Live is tenant + event scoped: the old global /admin/events/{event}
+    // route treated the event label as a client id and could admit another
+    // tenant's shoppers.
+    const url = eventId
+      ? `${API_BASE}/admin/clients/${clientId}/events/${encodeURIComponent(eventId)}/go-live`
+      : `${API_BASE}/admin/clients/${clientId}/go-live`;
 
     try {
-      const res = await fetch(`${API_BASE}/admin/events/${encodeURIComponent(eventIdInput.trim())}/go-live`, {
+      const res = await fetch(url, {
         method: "POST",
         headers: { "Authorization": `Bearer ${adminToken}` },
       });
@@ -105,7 +115,7 @@ export default function AdminDashboard() {
         setEventIdInput("");
         setTimeout(() => setActionMessage(""), 4000);
       } else {
-        setActionMessage(`Error: ${data.detail || "Failed to trigger drop"}`);
+        setActionMessage(`Error: ${data.detail || data.message || "Failed to trigger drop"}`);
       }
     } catch {
       setActionMessage("Network error triggering event drop.");
@@ -184,11 +194,18 @@ export default function AdminDashboard() {
           <form onSubmit={triggerGoLive} className="flex flex-col sm:flex-row gap-3">
             <input
               type="text"
-              placeholder="Event ID (e.g. drop_sneaker_2026)"
+              placeholder="Client ID (e.g. org_flash_tix_991)"
+              value={clientIdInput}
+              onChange={(e) => setClientIdInput(e.target.value)}
+              className="flex-1 bg-gray-950 border border-gray-800 text-white rounded-lg px-4 py-2.5 outline-none focus:border-emerald-500 transition text-sm"
+              required
+            />
+            <input
+              type="text"
+              placeholder="Event ID (optional, defaults to active drop)"
               value={eventIdInput}
               onChange={(e) => setEventIdInput(e.target.value)}
               className="flex-1 bg-gray-950 border border-gray-800 text-white rounded-lg px-4 py-2.5 outline-none focus:border-emerald-500 transition text-sm"
-              required
             />
             <button
               type="submit"

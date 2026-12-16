@@ -1,32 +1,91 @@
+import logging
 import secrets
-from datetime import datetime, timedelta, timezone
-from fastapi import APIRouter, Request, HTTPException
-import jwt
+from datetime import datetime, timezone
+from typing import Optional
 
-from core.config import SECRET_KEY, DEV_USERS, demo_mode_enabled
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+
+from core.config import DEV_USERS, demo_mode_enabled
 from core.client_config import is_suspended, pre_auth_window_hours
-from core.tiers import resolve_tiers
+from core.jwt_keys import FAST_PASS_TTL_SECONDS, encode_fast_pass
 from core.schemas import LoginRequest
+from core.supabase_auth import (
+    ShopperAuthError,
+    ShopperIdentity,
+    supabase_configured,
+    verify_supabase_token,
+)
+from core.tiers import resolve_tiers
+from middleware.rate_limit import enforce_login_rate_limit
 from services.scheduler import parse_start_time
 from services.tenant_context import get_tenant_service
 
+logger = logging.getLogger("uvicorn.error")
+
 router = APIRouter()
+security = HTTPBearer(auto_error=False)
 
 
-def verify_credentials(student_id: str, password: str) -> bool:
-    # The hard-coded DEV_USERS account is a local-demo convenience only.
-    if not demo_mode_enabled():
+def verify_credentials(student_id: Optional[str], password: Optional[str]) -> bool:
+    """Local-demo-only password check. Never active outside demo mode."""
+    if not demo_mode_enabled() or not student_id or not password:
         return False
     expected = DEV_USERS.get(student_id)
     return expected is not None and secrets.compare_digest(expected, password)
 
 
+def _resolve_identity(
+    request: Request,
+    body: Optional[LoginRequest],
+    credentials: Optional[HTTPAuthorizationCredentials],
+) -> ShopperIdentity:
+    """Prefer a real Supabase access token; fall back to demo users only."""
+    if credentials and credentials.credentials:
+        try:
+            return verify_supabase_token(credentials.credentials)
+        except ShopperAuthError as exc:
+            raise HTTPException(status_code=401, detail=str(exc))
+
+    if demo_mode_enabled():
+        if not body or not verify_credentials(body.student_id, body.password):
+            raise HTTPException(status_code=401, detail="Invalid credentials")
+        return ShopperIdentity(
+            subject=str(body.student_id),
+            email=None,
+            provider="demo",
+            claims={"sub": body.student_id},
+        )
+
+    if not supabase_configured():
+        raise HTTPException(
+            status_code=503,
+            detail="Shopper authentication is not configured for this deployment.",
+        )
+    raise HTTPException(
+        status_code=401,
+        detail="Sign in required: send a Supabase access token as a Bearer credential.",
+    )
+
+
 @router.post("/login")
-async def pre_warm_login(login_req: LoginRequest, request: Request):
-    if not verify_credentials(login_req.student_id, login_req.password):
-        raise HTTPException(status_code=401, detail="Invalid credentials")
-    
-    client_id = login_req.client_id or "default_client"
+async def pre_warm_login(
+    request: Request,
+    body: Optional[LoginRequest] = None,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+):
+    """Exchange a verified shopper identity for a tenant-bound fast-pass token.
+
+    The real path is ``Authorization: Bearer <supabase access token>``. The JSON
+    body is only accepted in demo mode (``BOUNCER_DEMO_MODE=true``).
+    """
+    client_id = (body.client_id if body and body.client_id else "default_client")
+    redis = request.app.state.redis
+
+    await enforce_login_rate_limit(
+        redis, request, "shopper", max_attempts=20, window_seconds=60
+    )
+
     tenant_service = get_tenant_service(request)
     cfg = await tenant_service.get_config(client_id) or {}
 
@@ -36,8 +95,9 @@ async def pre_warm_login(login_req: LoginRequest, request: Request):
         raise HTTPException(status_code=403, detail="This client's drop is currently suspended.")
 
     tiers = resolve_tiers(client_id, cfg)
+    identity = _resolve_identity(request, body, credentials)
 
-    # If client subscribed to Tier 1, enforce pre-auth collection window
+    # If the client subscribed to Tier 1, enforce the pre-auth collection window.
     if "tier1_queue" in tiers:
         start_time_val = cfg.get("start_time")
         if start_time_val:
@@ -57,10 +117,16 @@ async def pre_warm_login(login_req: LoginRequest, request: Request):
             except Exception:
                 pass
 
-    payload = {
-        "sub": login_req.student_id,
+    # Fast-pass tokens are signed with a per-tenant derived key, so a token
+    # issued for one store can never grant fast-lane access at another. The
+    # Supabase subject is carried through untouched as an opaque reference.
+    token = encode_fast_pass(client_id, identity.subject, email=identity.email)
+    return {
+        "access_token": token,
+        "token_type": "Bearer",
+        "expires_in": FAST_PASS_TTL_SECONDS,
         "client_id": client_id,
-        "type": "fast_pass",
-        "exp": datetime.now(timezone.utc) + timedelta(hours=48),
+        "subject": identity.subject,
+        "email": identity.email,
+        "provider": identity.provider,
     }
-    return {"access_token": jwt.encode(payload, SECRET_KEY, algorithm="HS256")}

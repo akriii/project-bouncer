@@ -4,7 +4,7 @@ import os
 from dotenv import load_dotenv
 from pathlib import Path
 
-from core.utils import parse_bool
+from core.utils import normalize_database_url, parse_bool, parse_int
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 ENV_PATH = BASE_DIR / ".env"
@@ -12,6 +12,9 @@ ENV_PATH = BASE_DIR / ".env"
 load_dotenv(dotenv_path=ENV_PATH)
 
 logger = logging.getLogger("uvicorn.error")
+
+ENVIRONMENT = (os.environ.get("BOUNCER_ENV") or "development").strip().lower() or "development"
+IS_PRODUCTION = ENVIRONMENT in {"production", "staging"}
 
 DEFAULT_SECRET_KEY = "super_secret_jwt_key_bouncer_2026"
 DEFAULT_INTENT_SECRET_KEY = "bouncer-shared-intent-secret-key-2026"
@@ -21,13 +24,82 @@ SECRET_KEY = os.environ.get("SECRET_KEY", DEFAULT_SECRET_KEY)
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "admin").strip()
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", DEFAULT_ADMIN_PASSWORD).strip()
 REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379")
-DATABASE_URL = os.environ.get("DATABASE_URL", "").strip()
+DATABASE_URL = normalize_database_url(os.environ.get("DATABASE_URL", ""))
 BOUNCER_ENCRYPTION_KEY = os.environ.get("BOUNCER_ENCRYPTION_KEY", "").strip()
 
 VALID_LANES = {"fast_lane", "auth_queue", "holding_pool"}
 DEV_USERS = {"test_user": "pwd"}
 
 INTENT_SECRET_KEY = os.environ.get("INTENT_SECRET_KEY", DEFAULT_INTENT_SECRET_KEY)
+
+# Only these peers may supply caller IP headers (X-Forwarded-For / X-Real-IP).
+# Defaults to loopback so a public client can never spoof its own address.
+# docker-compose and production must add the load balancer / compose subnet.
+DEFAULT_TRUSTED_PROXY_CIDRS = "127.0.0.1/32,::1/128"
+TRUSTED_PROXY_CIDRS = os.environ.get("TRUSTED_PROXY_CIDRS", DEFAULT_TRUSTED_PROXY_CIDRS)
+
+# Optional edge-set client IP header to prefer over X-Forwarded-For when the
+# peer is a trusted proxy. Render sits behind Cloudflare, which overwrites
+# CF-Connecting-IP at the edge; without this, walking X-Forwarded-For
+# right-to-left picks Cloudflare's edge IP and collapses every shopper into one
+# rate-limit bucket. Leave empty for local/Compose or non-Cloudflare proxies.
+PLATFORM_CLIENT_IP_HEADER = (os.environ.get("PLATFORM_CLIENT_IP_HEADER") or "").strip().lower()
+
+# Extra browser origins allowed to call the API (client storefronts, dashboards).
+CORS_ORIGINS = [
+    origin.strip()
+    for origin in (os.environ.get("CORS_ORIGINS") or "").split(",")
+    if origin.strip()
+]
+
+# --------------------------------------------------------------------- logging
+# JSON logs are required to ship request ids and latency through Render's log
+# drain. Local development keeps the human-readable uvicorn output.
+LOG_FORMAT = (os.environ.get("LOG_FORMAT") or "").strip().lower() or (
+    "json" if IS_PRODUCTION else "text"
+)
+LOG_LEVEL = (os.environ.get("LOG_LEVEL") or "INFO").strip().upper()
+REQUEST_ID_HEADER = (os.environ.get("REQUEST_ID_HEADER") or "X-Request-ID").strip()
+
+# Prometheus scrape protection. Empty means /metrics is public (acceptable on a
+# private network) -- set it in production if the endpoint is internet-facing.
+METRICS_TOKEN = (os.environ.get("METRICS_TOKEN") or "").strip()
+
+# ------------------------------------------------------------------- database
+# Connection budget: replicas x (DB_POOL_SIZE + DB_MAX_OVERFLOW). Supabase's
+# transaction pooler multiplexes, so keep the per-replica pool small.
+DB_POOL_SIZE = parse_int(os.environ.get("DB_POOL_SIZE"), 5)
+DB_MAX_OVERFLOW = parse_int(os.environ.get("DB_MAX_OVERFLOW"), 5)
+DB_POOL_TIMEOUT = parse_int(os.environ.get("DB_POOL_TIMEOUT"), 10)
+DB_POOL_RECYCLE = parse_int(os.environ.get("DB_POOL_RECYCLE"), 1800)
+DB_CONNECT_TIMEOUT = parse_int(os.environ.get("DB_CONNECT_TIMEOUT"), 10)
+# Force NullPool even on a direct/session-pooler connection (useful for serverless
+# or when an external pooler is doing the multiplexing).
+DB_FORCE_NULL_POOL = parse_bool(os.environ.get("DB_FORCE_NULL_POOL"), default=False)
+
+# ------------------------------------------------------------------- Supabase
+# Step 1.10: real shopper identity. Supabase Auth issues access tokens; Bouncer
+# verifies them and never stores shopper PII. Provide either a JWKS URL (new
+# asymmetric signing keys, preferred) or the legacy project JWT secret.
+SUPABASE_URL = (os.environ.get("SUPABASE_URL") or "").strip().rstrip("/")
+SUPABASE_JWKS_URL = (os.environ.get("SUPABASE_JWKS_URL") or "").strip()
+SUPABASE_JWT_SECRET = (os.environ.get("SUPABASE_JWT_SECRET") or "").strip()
+SUPABASE_AUDIENCE = (os.environ.get("SUPABASE_AUDIENCE") or "authenticated").strip()
+SUPABASE_ISSUER = (os.environ.get("SUPABASE_ISSUER") or "").strip() or (
+    f"{SUPABASE_URL}/auth/v1" if SUPABASE_URL else ""
+)
+SUPABASE_LEEWAY_SECONDS = parse_int(os.environ.get("SUPABASE_LEEWAY_SECONDS"), 30)
+# Deployments that do not sell pre-auth/fast-pass can run Tier 1 without shopper
+# identity. Flip this on to make missing Supabase config a startup failure.
+REQUIRE_SHOPPER_AUTH = parse_bool(os.environ.get("BOUNCER_REQUIRE_SHOPPER_AUTH"), default=False)
+
+VERSION = (
+    os.environ.get("BOUNCER_VERSION")
+    or os.environ.get("RENDER_GIT_COMMIT")
+    or os.environ.get("GIT_COMMIT")
+    or "dev"
+).strip()
+
 
 
 def demo_mode_enabled() -> bool:
@@ -58,8 +130,20 @@ def validate_runtime_secrets() -> None:
     if not BOUNCER_ENCRYPTION_KEY:
         problems.append("BOUNCER_ENCRYPTION_KEY must be set to encrypt tenant secrets at rest")
 
+    if REQUIRE_SHOPPER_AUTH and not (SUPABASE_JWKS_URL or SUPABASE_URL or SUPABASE_JWT_SECRET):
+        problems.append(
+            "SUPABASE_URL (or SUPABASE_JWKS_URL / SUPABASE_JWT_SECRET) is required when "
+            "BOUNCER_REQUIRE_SHOPPER_AUTH=true"
+        )
+
     if problems:
         raise RuntimeError(
             "Insecure backend configuration (set BOUNCER_DEMO_MODE=true only for local demos): "
             + "; ".join(problems)
+        )
+
+    if not (SUPABASE_JWKS_URL or SUPABASE_URL or SUPABASE_JWT_SECRET):
+        logger.warning(
+            "Supabase Auth is not configured: POST /login will reject shoppers outside demo "
+            "mode. Set SUPABASE_URL (recommended) or SUPABASE_JWKS_URL / SUPABASE_JWT_SECRET."
         )

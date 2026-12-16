@@ -60,3 +60,21 @@ def parse_int(value: Any, default: int) -> int:
     except (TypeError, ValueError):
         logger.warning("Unrecognised int config value %r; using default=%s", value, default)
         return default
+
+
+def normalize_database_url(value: Any) -> str:
+    """Normalize a Postgres URL for SQLAlchemy's asyncpg driver.
+
+    Supabase's "Connect" dialog and most hosting dashboards hand out URLs with
+    the plain ``postgresql://`` (or legacy ``postgres://``) scheme. SQLAlchemy
+    would then look for a synchronous driver, so normalize to the asyncpg
+    dialect automatically. Already-normalized URLs pass through unchanged.
+    """
+    if not isinstance(value, str):
+        return ""
+    raw = value.strip()
+    if raw.startswith("postgresql://"):
+        return "postgresql+asyncpg://" + raw[len("postgresql://") :]
+    if raw.startswith("postgres://"):
+        return "postgresql+asyncpg://" + raw[len("postgres://") :]
+    return raw

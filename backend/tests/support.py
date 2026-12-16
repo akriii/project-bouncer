@@ -56,6 +56,7 @@ class FakeRedis:
         self.hashes: dict[str, dict] = {}
         self.kv: dict[str, str] = {}
         self.sets: dict[str, set] = {}
+        self.zsets: dict[str, dict[str, float]] = {}
         self.expirations: dict[str, int] = {}
         self.lists: dict[str, list] = {}
         self.published: list[tuple] = []
@@ -74,6 +75,9 @@ class FakeRedis:
     async def get(self, key):
         return self.kv.get(key)
 
+    async def ping(self):
+        return True
+
     async def set(self, key, value, ex=None, nx=False):
         if nx and key in self.kv:
             return None
@@ -85,7 +89,7 @@ class FakeRedis:
     async def delete(self, *keys):
         count = 0
         for key in keys:
-            for store in (self.hashes, self.kv, self.sets, self.expirations):
+            for store in (self.hashes, self.kv, self.sets, self.zsets, self.expirations, self.lists):
                 if key in store:
                     store.pop(key, None)
                     count += 1
@@ -147,6 +151,75 @@ class FakeRedis:
     async def publish(self, channel, message):
         self.published.append((channel, message))
         return 1
+
+    # sorted sets (active-session heartbeats, admission windows)
+    async def zadd(self, key, mapping):
+        target = self.zsets.setdefault(key, {})
+        added = 0
+        for member, score in mapping.items():
+            member = str(member)
+            if member not in target:
+                added += 1
+            target[member] = float(score)
+        return added
+
+    async def zrem(self, key, *members):
+        target = self.zsets.get(key, {})
+        removed = 0
+        for member in members:
+            if str(member) in target:
+                del target[str(member)]
+                removed += 1
+        return removed
+
+    async def zcard(self, key):
+        return len(self.zsets.get(key, {}))
+
+    @staticmethod
+    def _score(value):
+        if value in ("-inf", b"-inf"):
+            return float("-inf")
+        if value in ("+inf", b"+inf"):
+            return float("inf")
+        return float(value)
+
+    async def zcount(self, key, low, high):
+        low, high = self._score(low), self._score(high)
+        return sum(
+            1 for score in self.zsets.get(key, {}).values() if low <= score <= high
+        )
+
+    async def zremrangebyscore(self, key, low, high):
+        target = self.zsets.get(key, {})
+        low, high = self._score(low), self._score(high)
+        stale = [member for member, score in target.items() if low <= score <= high]
+        for member in stale:
+            del target[member]
+        return len(stale)
+
+    async def eval(self, script, numkeys, *args):
+        """Minimal stand-in for the admission Lua script (sliding window + LPOP)."""
+        window_key, queue_key = args[0], args[1]
+        now, window, capacity, max_out = (float(value) for value in args[2:6])
+
+        target = self.zsets.setdefault(window_key, {})
+        for member, score in list(target.items()):
+            if score <= now - window:
+                del target[member]
+
+        allow = int(capacity) - len(target)
+        if allow < 1:
+            return []
+
+        queued = self.lists.get(queue_key, [])
+        out = []
+        while queued and len(out) < allow and len(out) < int(max_out):
+            item = queued.pop(0)
+            out.append(item)
+            target[item] = now
+
+        self.expirations[window_key] = int(window / 1000)
+        return out
 
     def pipeline(self):
         return FakePipeline(self)

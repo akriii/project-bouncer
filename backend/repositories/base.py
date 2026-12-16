@@ -53,9 +53,15 @@ class TenantRepository(Protocol):
 
     async def set_tiers(self, client_id: str, tiers: list[str]) -> dict: ...
 
-    async def update_drop(self, client_id: str, fields: dict) -> dict: ...
+    async def update_drop(
+        self, client_id: str, fields: dict, event_id: Optional[str] = None
+    ) -> dict:
+        """Update one event's drop config (the active drop when ``event_id`` is None)."""
 
     async def rotate_secret(self, client_id: str, new_secret: str) -> dict: ...
+
+    async def bump_token_version(self, client_id: str) -> int:
+        """Invalidate every outstanding dashboard JWT for this tenant."""
 
     async def record_audit(
         self,

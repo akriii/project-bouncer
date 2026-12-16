@@ -2,17 +2,26 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field, field_validator
 
 CLIENT_ID_PATTERN = r"^[A-Za-z0-9_-]{3,64}$"
+EVENT_ID_PATTERN = r"^[A-Za-z0-9_-]{1,64}$"
 
 
 class LoginRequest(BaseModel):
-    student_id: str = Field(min_length=1, max_length=128)
-    password: str = Field(min_length=1, max_length=256)
+    # ``student_id``/``password`` are the demo-only legacy path. Real shoppers
+    # send a Supabase access token in the Authorization header instead.
+    student_id: Optional[str] = Field(default=None, min_length=1, max_length=128)
+    password: Optional[str] = Field(default=None, min_length=1, max_length=256)
     client_id: Optional[str] = Field(default="default_client", min_length=1, max_length=128)
 
 
 class JoinRequest(BaseModel):
     client_id: str = Field(default="default_client", min_length=1, max_length=128)
     return_to: Optional[str] = Field(default=None, max_length=2048)
+    event_id: Optional[str] = Field(
+        default=None,
+        max_length=64,
+        pattern=EVENT_ID_PATTERN,
+        description="Tenant-scoped drop label. Defaults to the client's active drop.",
+    )
 
 
 class AdminLoginRequest(BaseModel):
@@ -26,6 +35,12 @@ class ClientLoginRequest(BaseModel):
 
 
 class ClientConfigUpdateRequest(BaseModel):
+    event_id: Optional[str] = Field(
+        default=None,
+        max_length=64,
+        pattern=EVENT_ID_PATTERN,
+        description="Which of the client's drops to update. Defaults to the active drop.",
+    )
     redirect_url: Optional[str] = Field(default=None, max_length=2048)
     allowed_origins: Optional[str] = Field(default=None, max_length=4096)
     start_time: Optional[str] = Field(default=None, max_length=64)

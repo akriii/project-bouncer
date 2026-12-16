@@ -1,9 +1,12 @@
-import asyncio
 import json
 import logging
 import random
+import asyncio
 from typing import Optional
 
+from core import redis_keys as keys
+from core.client_config import is_live_value
+from core.events import event_ids_from_config, resolve_event_id
 from core.redis_utils import decode_hash
 from core.tiers import has_tier, resolve_tiers
 from services.tickets import TicketSigningError, publish_entry_ticket
@@ -12,151 +15,157 @@ logger = logging.getLogger("uvicorn.error")
 
 _shuffle_rng = random.SystemRandom()
 GO_LIVE_LOCK_TTL_SECONDS = 30
+EVENT_ACTIVE_TTL_SECONDS = 24 * 3600
+
+
+def _decode(value) -> str:
+    return value.decode("utf-8") if isinstance(value, bytes) else str(value)
+
+
+async def _load_config(redis_client, client_id: str, tenant_service) -> dict:
+    if tenant_service is not None:
+        return await tenant_service.get_config(client_id) or {}
+    return decode_hash(await redis_client.hgetall(keys.config_key(client_id)))
 
 
 async def execute_grand_shuffle(
     redis_client, client_id: str, event_id: Optional[str] = None, tenant_service=None
 ) -> dict:
-    """Scramble the pre-drop holding pool and transition users.
+    """Scramble one event's pre-drop holding pool and transition its users.
 
-    Users with tier1_queue are pushed to queue:{session_client}:auth_queue in randomized order.
-    Users without tier1_queue are directly issued signed entry tickets.
-    Future shoppers bypass the holding pool.
-
-    A short Redis lock makes the transition idempotent when the scheduler and a
-    manual Go-Live call race each other.
+    Keys are scoped to ``(client_id, event_id)`` so two tenants (or two events)
+    can never drain or admit each other's shoppers. A client may only have one
+    live event at a time; a second Go-Live returns ``already_live``.
     """
-    lock_key = f"go_live_lock:{client_id}"
+    cfg = await _load_config(redis_client, client_id, tenant_service)
+
+    try:
+        event = resolve_event_id(cfg, event_id)
+    except ValueError as exc:
+        return {
+            "status": "invalid_event",
+            "message": str(exc),
+            "event_id": event_id or "",
+            "users_shuffled": 0,
+            "users_queued": 0,
+            "users_released": 0,
+        }
+
+    # One live event per client, enforced across events.
+    for other in event_ids_from_config(cfg):
+        if other == event:
+            continue
+        if is_live_value(await redis_client.get(keys.event_active(client_id, other))):
+            return {
+                "status": "already_live",
+                "message": f"Event {other!r} is already live for {client_id}.",
+                "event_id": other,
+                "users_shuffled": 0,
+                "users_queued": 0,
+                "users_released": 0,
+            }
+
+    lock_key = keys.go_live_lock(client_id, event)
     acquired = await redis_client.set(lock_key, "1", nx=True, ex=GO_LIVE_LOCK_TTL_SECONDS)
     if not acquired:
         return {
             "status": "already_running",
-            "message": f"Go-Live for {client_id} is already in progress.",
+            "message": f"Go-Live for {client_id}/{event} is already in progress.",
+            "event_id": event,
             "users_shuffled": 0,
             "users_queued": 0,
             "users_released": 0,
         }
 
     try:
-        return await _execute_shuffle(redis_client, client_id, event_id, tenant_service)
+        return await _execute_shuffle(redis_client, client_id, event, cfg, tenant_service)
     finally:
         try:
             await redis_client.delete(lock_key)
         except Exception as exc:
-            logger.warning("Failed to release go-live lock for %s: %s", client_id, exc)
+            logger.warning("Failed to release go-live lock for %s/%s: %s", client_id, event, exc)
 
 
 async def _execute_shuffle(
-    redis_client, client_id: str, event_id: Optional[str], tenant_service=None
+    redis_client, client_id: str, event: str, cfg: dict, tenant_service
 ) -> dict:
-    pool_keys = [f"lottery_pool:{client_id}"]
-    if event_id and event_id != client_id:
-        pool_keys.append(f"lottery_pool:{event_id}")
+    pool_key = keys.lottery_pool(client_id, event)
 
-    waiting_users_set = set()
-    for pk in pool_keys:
-        members = await redis_client.smembers(pk)
-        for m in members:
-            waiting_users_set.add(m.decode("utf-8") if isinstance(m, bytes) else m)
+    members = await redis_client.smembers(pool_key)
+    waiting_users = [_decode(member) for member in members]
 
-    waiting_users = list(waiting_users_set)
-
-    # Mark client and event drops as live
-    await redis_client.set(f"event_active:{client_id}", "true")
-    if event_id:
-        await redis_client.set(f"event_active:{event_id}", "true")
+    # Mark this event live. The flag expires so a finished drop cannot make the
+    # next campaign skip the lottery.
+    await redis_client.set(
+        keys.event_active(client_id, event), "true", ex=EVENT_ACTIVE_TTL_SECONDS
+    )
 
     if not waiting_users:
-        # Broadcast event live even if pool is empty
         await redis_client.publish(
             "bouncer_channel",
-            json.dumps({"type": "event_live", "client_id": client_id, "event_id": event_id or client_id}),
+            json.dumps(
+                {"type": "event_live", "client_id": client_id, "event_id": event}
+            ),
         )
         return {
             "status": "success",
-            "message": f"Drop {client_id} is live (0 users in pool).",
+            "message": f"Drop {client_id}/{event} is live (0 users in pool).",
+            "event_id": event,
             "users_shuffled": 0,
             "users_queued": 0,
             "users_released": 0,
         }
 
-    # 1. THE SHUFFLE: cryptographically-seeded scramble neutralises bot camping
+    # 1. THE SHUFFLE: cryptographic scramble neutralises bot camping
     _shuffle_rng.shuffle(waiting_users)
 
     # 2. Batch-read sessions (one round-trip instead of N serial round-trips)
     raw_sessions = await asyncio.gather(
-        *(redis_client.hgetall(f"session:{session_id}") for session_id in waiting_users)
+        *(redis_client.hgetall(keys.session(session_id)) for session_id in waiting_users)
     )
     sessions = {
         session_id: decode_hash(raw)
         for session_id, raw in zip(waiting_users, raw_sessions)
     }
 
-    # 3. Resolve each involved tenant's subscription (cache-first via registry)
-    session_clients = {
-        session.get("client_id") or client_id for session in sessions.values()
-    }
-    if tenant_service is not None:
-        configs = {}
-        for session_client in session_clients:
-            configs[session_client] = await tenant_service.get_config(session_client) or {}
-    else:
-        raw_configs = await asyncio.gather(
-            *(redis_client.hgetall(f"config:{session_client}") for session_client in session_clients)
-        )
-        configs = {
-            session_client: decode_hash(raw)
-            for session_client, raw in zip(session_clients, raw_configs)
-        }
+    tiers = resolve_tiers(client_id, cfg)
 
-    # 4. Separate into Tier 1 (FIFO queue) vs Direct (Instant Ticket)
+    # 3. Separate into Tier 1 (FIFO queue) vs Direct (Instant Ticket)
     queued = []
     direct = []
-
     pipeline = redis_client.pipeline()
 
     for session_id in waiting_users:
-        session = sessions.get(session_id, {})
-        session_client = session.get("client_id") or client_id
-        s_tiers = resolve_tiers(session_client, configs.get(session_client, {}))
-
-        if has_tier(s_tiers, "tier1_queue"):
+        if has_tier(tiers, "tier1_queue"):
             queued.append(session_id)
-            pipeline.rpush(f"queue:{session_client}:auth_queue", session_id)
+            pipeline.rpush(keys.queue(client_id, event, "auth_queue"), session_id)
         else:
             direct.append(session_id)
 
-    for pk in pool_keys:
-        pipeline.delete(pk)
-
+    pipeline.delete(pool_key)
     await pipeline.execute()
 
-    # 5. Broadcast to WebSockets that event is live
+    # 4. Broadcast to WebSockets that the event is live
     await redis_client.publish(
         "bouncer_channel",
-        json.dumps({
-            "type": "event_live",
-            "client_id": client_id,
-            "event_id": event_id or client_id,
-        }),
+        json.dumps({"type": "event_live", "client_id": client_id, "event_id": event}),
     )
 
-    # 6. Release direct ticket holders
+    # 5. Release direct ticket holders
     released = 0
     for session_id in direct:
-        session = sessions.get(session_id, {})
-        session_client = session.get("client_id") or client_id
         try:
             await publish_entry_ticket(redis_client, session_id, tenant_service)
         except TicketSigningError as exc:
             logger.error("Skipping direct release for %s: %s", session_id, exc)
             continue
         released += 1
-        await redis_client.incr(f"metrics:{session_client}:admitted_users")
+        await redis_client.incr(keys.metric(client_id, event, "admitted_users"))
 
     return {
         "status": "success",
-        "message": f"Drop {client_id} is now LIVE.",
+        "message": f"Drop {client_id}/{event} is now LIVE.",
+        "event_id": event,
         "users_shuffled": len(waiting_users),
         "users_queued": len(queued),
         "users_released": released,

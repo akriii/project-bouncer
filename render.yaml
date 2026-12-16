@@ -1,0 +1,79 @@
+# Render blueprint (Step 1.9).
+#
+# Apply with `render.yaml` in the repo root and create the blueprint from the
+# Render dashboard. Secret values marked `sync: false` are prompted for once and
+# then stored in Render's secret store; they must never be committed.
+#
+# Migrations run in `preDeployCommand`, exactly once per deploy, before the new
+# replicas receive traffic. They deliberately do NOT run in the app lifespan:
+# with more than one replica that is a DDL race.
+services:
+  - type: web
+    name: bouncer-api
+    runtime: docker
+    plan: starter
+    region: singapore
+    dockerfilePath: ./backend/Dockerfile
+    dockerContext: ./backend
+    healthCheckPath: /health
+    preDeployCommand: python scripts/tenant_registry.py migrate
+    autoDeploy: true
+    envVars:
+      - key: BOUNCER_ENV
+        value: production
+      - key: LOG_FORMAT
+        value: json
+      - key: BOUNCER_DEMO_MODE
+        value: "false"
+      # Supabase Postgres. Use the transaction pooler (:6543) for the web
+      # service, or the session pooler (:5432) with small pools. The code
+      # switches to NullPool automatically for :6543.
+      - key: DATABASE_URL
+        sync: false
+      # Render Redis is private-network only; the connection string is injected.
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: bouncer-redis
+          property: connectionString
+      - key: SECRET_KEY
+        sync: false
+      - key: INTENT_SECRET_KEY
+        sync: false
+      - key: BOUNCER_ENCRYPTION_KEY
+        sync: false
+      - key: ADMIN_USERNAME
+        value: admin
+      - key: ADMIN_PASSWORD
+        sync: false
+      - key: METRICS_TOKEN
+        generateValue: true
+      # Render terminates TLS on its load balancer; peers arrive from the
+      # private 10.0.0.0/8 network.
+      - key: TRUSTED_PROXY_CIDRS
+        value: 10.0.0.0/8
+      # Render sits behind Cloudflare, which overwrites CF-Connecting-IP with
+      # the true shopper IP. Without this, per-IP rate limits would key on
+      # Cloudflare's edge IP and bucket every shopper together.
+      - key: PLATFORM_CLIENT_IP_HEADER
+        value: CF-Connecting-IP
+      # Supabase Auth (Step 1.10). SUPABASE_URL alone enables JWKS verification
+      # (the current Supabase signing-key mode). For legacy HS256 projects,
+      # add SUPABASE_JWT_SECRET manually in the Render dashboard instead.
+      - key: SUPABASE_URL
+        sync: false
+      - key: BOUNCER_REQUIRE_SHOPPER_AUTH
+        value: "true"
+      # Comma-separated client storefront origins.
+      - key: CORS_ORIGINS
+        sync: false
+
+  - type: keyvalue
+    name: bouncer-redis
+    plan: starter
+    region: singapore
+    # Empty allow-list = reachable only from this Render account's private
+    # network, never the public internet.
+    ipAllowList: []
+    # Never evict a shopper to make room for another key.
+    maxmemoryPolicy: noeviction

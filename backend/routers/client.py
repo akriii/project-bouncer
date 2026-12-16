@@ -1,29 +1,42 @@
+import logging
 import secrets
-from datetime import datetime, timedelta, timezone
-from fastapi import APIRouter, Depends, Request, HTTPException
+from typing import Optional
+
+from fastapi import APIRouter, Depends, Request, HTTPException, Query
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 import jwt
 
-from core.config import SECRET_KEY, VALID_LANES
+from core import redis_keys as keys
 from core.client_config import (
     auto_start_enabled,
     client_login_secret,
+    is_live_value,
     is_suspended,
     pre_auth_window_hours,
     process_rate,
 )
+from core.config import VALID_LANES
 from core.crypto import secret_prefix
+from core.events import event_ids_from_config
+from core.jwt_keys import decode_client_token, encode_client_token
 from core.tiers import resolve_tiers, TIER_FLAGS
 from core.utils import parse_bool
 from core.schemas import ClientLoginRequest, ClientConfigUpdateRequest
 from middleware.bot_protection import resolve_client_ip
 from middleware.rate_limit import enforce_login_rate_limit
+from services import sessions
 from services.scheduler import compute_drop_stage
 from services.shuffle import execute_grand_shuffle
 from services.tenant_context import get_tenant_service
 
+logger = logging.getLogger("uvicorn.error")
+
 router = APIRouter(prefix="/client")
 security = HTTPBearer()
+
+
+def _active_event(cfg: dict) -> str:
+    return (cfg or {}).get("event_id") or keys.EVENT_DEFAULT
 
 
 async def require_client(
@@ -31,18 +44,29 @@ async def require_client(
     credentials: HTTPAuthorizationCredentials = Depends(security),
 ) -> dict:
     try:
-        payload = jwt.decode(credentials.credentials, SECRET_KEY, algorithms=["HS256"])
-        if payload.get("type") != "client" or not payload.get("client_id"):
-            raise HTTPException(status_code=403, detail="Forbidden: Client credentials required")
+        # Verified against a key derived from this tenant's id + token version,
+        # so a token for another tenant (or one signed with the global key)
+        # cannot be replayed here.
+        payload = decode_client_token(credentials.credentials)
     except jwt.PyJWTError:
         raise HTTPException(status_code=401, detail="Invalid or expired client session")
 
+    client_id = payload.get("client_id")
+    if not client_id:
+        raise HTTPException(status_code=403, detail="Forbidden: Client credentials required")
+
     # Suspension takes effect immediately for dashboard calls as well as /join.
-    cfg = await get_tenant_service(request).get_config(payload["client_id"])
+    cfg = await get_tenant_service(request).get_config(client_id)
     if cfg is None:
         raise HTTPException(status_code=403, detail="Client not found")
     if is_suspended(cfg):
         raise HTTPException(status_code=403, detail="Client account is suspended")
+
+    # Revocation: bumping token_version invalidates every outstanding token for
+    # this tenant without touching anyone else.
+    current_version = int(cfg.get("token_version") or 1)
+    if int(payload.get("ver") or 1) != current_version:
+        raise HTTPException(status_code=401, detail="Client session has been revoked")
 
     return payload
 
@@ -65,16 +89,10 @@ async def client_login(req: ClientLoginRequest, request: Request):
     if not expected_secret or not secrets.compare_digest(req.secret_key, expected_secret):
         raise HTTPException(status_code=401, detail="Invalid client secret key")
 
-    payload = {
-        "sub": req.client_id,
-        "client_id": req.client_id,
-        "type": "client",
-        "exp": datetime.now(timezone.utc) + timedelta(hours=24),
-    }
-    return {
-        "access_token": jwt.encode(payload, SECRET_KEY, algorithm="HS256"),
-        "client_id": req.client_id,
-    }
+    token = encode_client_token(
+        req.client_id, token_version=int(cfg.get("token_version") or 1)
+    )
+    return {"access_token": token, "client_id": req.client_id}
 
 
 @router.get("/config")
@@ -83,12 +101,15 @@ async def get_client_config(request: Request, client_data: dict = Depends(requir
     tenant_service = get_tenant_service(request)
 
     cfg = await tenant_service.get_config(client_id) or {}
-    is_live = parse_bool(await request.app.state.redis.get(f"event_active:{client_id}"), default=False)
+    event_id = _active_event(cfg)
+    is_live = is_live_value(await request.app.state.redis.get(keys.event_active(client_id, event_id)))
     tiers = resolve_tiers(client_id, cfg)
     stage_info = compute_drop_stage(cfg, is_live)
 
     return {
         "client_id": client_id,
+        "event_id": event_id,
+        "event_ids": event_ids_from_config(cfg),
         "redirect_url": cfg.get("redirect_url", "http://localhost:8001/checkout"),
         "allowed_origins": cfg.get("allowed_origins", ""),
         "start_time": cfg.get("start_time", ""),
@@ -113,16 +134,15 @@ async def update_client_config(
     client_id = client_data["client_id"]
     tenant_service = get_tenant_service(request)
 
-    fields = {
-        key: value
-        for key, value in update_data.model_dump(exclude_unset=True).items()
-        if value is not None
-    }
+    raw = update_data.model_dump(exclude_unset=True)
+    event_id = raw.pop("event_id", None)
+    fields = {key: value for key, value in raw.items() if value is not None}
 
     try:
         await tenant_service.update_drop(
             client_id,
             fields,
+            event_id=event_id,
             actor_type="client",
             actor_id=client_id,
             ip=resolve_client_ip(request),
@@ -152,11 +172,20 @@ async def get_client_credentials(request: Request, client_data: dict = Depends(r
 
 
 @router.post("/go-live")
-async def trigger_client_go_live(request: Request, client_data: dict = Depends(require_client)):
+async def trigger_client_go_live(
+    request: Request,
+    event_id: Optional[str] = Query(default=None),
+    client_data: dict = Depends(require_client),
+):
     client_id = client_data["client_id"]
     tenant_service = get_tenant_service(request)
+
+    if event_id is None:
+        cfg = await tenant_service.get_config(client_id) or {}
+        event_id = _active_event(cfg)
+
     result = await execute_grand_shuffle(
-        request.app.state.redis, client_id, tenant_service=tenant_service
+        request.app.state.redis, client_id, event_id, tenant_service=tenant_service
     )
     await tenant_service.record_go_live(
         client_id,
@@ -169,19 +198,33 @@ async def trigger_client_go_live(request: Request, client_data: dict = Depends(r
 
 
 @router.post("/flush/{lane}")
-async def emergency_client_flush(lane: str, request: Request, client_data: dict = Depends(require_client)):
+async def emergency_client_flush(
+    lane: str,
+    request: Request,
+    event_id: Optional[str] = Query(default=None),
+    client_data: dict = Depends(require_client),
+):
     client_id = client_data["client_id"]
     if lane not in VALID_LANES:
         raise HTTPException(status_code=400, detail="Invalid lane")
 
+    tenant_service = get_tenant_service(request)
+    if event_id is None:
+        cfg = await tenant_service.get_config(client_id) or {}
+        event_id = _active_event(cfg)
+
     redis = request.app.state.redis
     if lane == "holding_pool":
-        await redis.delete(f"lottery_pool:{client_id}")
+        await redis.delete(keys.lottery_pool(client_id, event_id))
     else:
-        # Flush only this client's queue
-        await redis.delete(f"queue:{client_id}:{lane}")
+        # Flush only this client's event queue.
+        await redis.delete(keys.queue(client_id, event_id, lane))
 
-    return {"message": f"Successfully cleared {lane} for client {client_id}"}
+    return {
+        "message": f"Successfully cleared {lane} for client {client_id}/{event_id}",
+        "client_id": client_id,
+        "event_id": event_id,
+    }
 
 
 @router.get("/metrics")
@@ -191,12 +234,13 @@ async def get_client_metrics(request: Request, client_data: dict = Depends(requi
     tenant_service = get_tenant_service(request)
 
     cfg = await tenant_service.get_config(client_id) or {}
-    is_live = parse_bool(await redis.get(f"event_active:{client_id}"), default=False)
+    event_id = _active_event(cfg)
+    is_live = is_live_value(await redis.get(keys.event_active(client_id, event_id)))
     stage_info = compute_drop_stage(cfg, is_live)
 
-    holding_pool_count = await redis.scard(f"lottery_pool:{client_id}")
-    auth_queue_count = await redis.llen(f"queue:{client_id}:auth_queue")
-    fast_lane_count = await redis.llen(f"queue:{client_id}:fast_lane")
+    holding_pool_count = await redis.scard(keys.lottery_pool(client_id, event_id))
+    auth_queue_count = await redis.llen(keys.queue(client_id, event_id, "auth_queue"))
+    fast_lane_count = await redis.llen(keys.queue(client_id, event_id, "fast_lane"))
 
     def safe_int(v, default=0):
         try:
@@ -204,12 +248,13 @@ async def get_client_metrics(request: Request, client_data: dict = Depends(requi
         except (ValueError, TypeError):
             return default
 
-    rejected_bots = safe_int(await redis.get(f"metrics:{client_id}:rejected_bots"))
-    admitted_users = safe_int(await redis.get(f"metrics:{client_id}:admitted_users"))
-    active_sessions = await redis.scard(f"bouncer_active_sessions:{client_id}")
+    rejected_bots = safe_int(await redis.get(keys.client_metric(client_id, "rejected_bots")))
+    admitted_users = safe_int(await redis.get(keys.metric(client_id, event_id, "admitted_users")))
+    active_sessions = await sessions.count_active(redis, client_id)
 
     return {
         "client_id": client_id,
+        "event_id": event_id,
         "holding_pool_count": holding_pool_count,
         "auth_queue_count": auth_queue_count,
         "fast_lane_count": fast_lane_count,

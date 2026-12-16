@@ -1,0 +1,37 @@
+# Local development overlay (auto-loaded by `docker compose`).
+#
+# Adds published ports, hot reload and a single backend replica. It deliberately
+# does NOT define a database: `DATABASE_URL` comes from backend/.env for the
+# app, the migration job and production alike. Point backend/.env at Supabase
+# (or any Postgres) and the whole stack follows.
+#
+# BOUNCER_DEMO_MODE is also left in backend/.env, so a deployment cannot
+# accidentally inherit local demo shortcuts.
+services:
+  redis:
+    ports:
+      - "6379:6379"
+
+  backend:
+    environment:
+      BOUNCER_ENV: development
+      LOG_FORMAT: text
+    command:
+      - uvicorn
+      - main:app
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8000"
+      - --reload
+      - --no-access-log
+    deploy:
+      replicas: 1
+
+  nginx:
+    ports:
+      - "8000:80"
+
+  frontend:
+    ports:
+      - "5174:5174"

@@ -54,7 +54,7 @@ Bouncer routes inbound traffic dynamically based on each client's subscription t
 ### 3. Tier 3: Intent & Lottery (The Scalper Killer)
 * **Cryptographic Pre-Cart Intent:** Requires an `X-Intent-Token` signed by the client's private backend, verifying identity and drop target before queue admission.
 * **Single-Use Nonce Defense:** Enforces unique token IDs (`jti`) in Redis to eliminate token reuse and replay attacks.
-* **The Holding Pool:** Users arriving before drop time are placed in an unordered Redis Set (`lottery_pool:{event_id}`).
+* **The Holding Pool:** Users arriving before drop time are placed in an unordered Redis Set (`lottery_pool:{client_id}:{event_id}`).
 * **The Grand Shuffle:** When an administrator triggers the Go-Live API, Bouncer scrambles the holding pool randomly and flushes all waiting users into the active queue simultaneously, completely eliminating the millisecond advantage of early camping bots.
 
 ---
@@ -79,8 +79,11 @@ In the `backend/` directory, verify or create your `.env` file:
 
 ```env
 # backend/.env
-REDIS_URL=redis://redis:6379
-DATABASE_URL=postgresql+asyncpg://bouncer:bouncer@postgres:5432/bouncer
+REDIS_URL=redis://:bouncer_local_redis_change_me@redis:6379/0
+# Supabase Postgres. Use the Session pooler string from
+# Supabase -> Connect (IPv4, so it works from Docker and Render).
+# The transaction pooler (:6543) also works; db/session.py adapts automatically.
+DATABASE_URL=postgresql+asyncpg://postgres.<ref>:<password>@aws-0-<region>.pooler.supabase.com:5432/postgres?ssl=require
 SECRET_KEY=super_secret_jwt_key_bouncer_2026
 INTENT_SECRET_KEY=bouncer-shared-intent-secret-key-2026
 
@@ -96,14 +99,46 @@ ADMIN_API_KEY=super_secure_admin_key_123
 # Local demo shortcuts: default_client, dev users, and Redis-only tenant
 # storage when DATABASE_URL is unset. Must be false in production.
 BOUNCER_DEMO_MODE=true
+
+# development | staging | production. Production defaults to JSON logs.
+BOUNCER_ENV=development
+
+# CIDRs allowed to send X-Forwarded-For / X-Real-IP. Defaults to loopback.
+# Add your load balancer range (Render) or the compose subnet.
+TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128,172.16.0.0/12
+# Render/Cloudflare overwrites this header with the real client IP. Leave empty locally.
+PLATFORM_CLIENT_IP_HEADER=
+
+# Real shopper identity (Step 1.10). SUPABASE_URL is enough: the JWKS endpoint
+# is derived. Demo mode falls back to test_user/pwd when this is empty.
+SUPABASE_URL=
+SUPABASE_JWT_SECRET=
+```
+
+`DATABASE_URL` in `backend/.env` is the single source of truth for which database
+Docker uses — the app and the one-shot `migrate` job both read it. No Compose file
+hardcodes a database host. `docker-compose.yml` is production-shaped;
+`docker-compose.override.yml` is loaded automatically for local development and
+adds published ports, hot reload and a single backend replica.
+
+Apply the schema (also runs automatically as the `migrate` service on every
+`docker compose up`):
+
+```powershell
+cd backend
+python scripts/tenant_registry.py migrate
 ```
 
 In the `frontend/` directory, set the backend API endpoint:
 
 ```env
-# frontend/.env
+# frontend/.env (local development)
 VITE_API_URL=http://localhost:8000
 ```
+
+For the Vercel deployment set `VITE_API_URL` to the Render backend URL
+(`https://<your-service>.onrender.com`) in Vercel's environment variables, and
+add the Vercel origin to `CORS_ORIGINS` on Render.
 
 ### 3. Build & Run the Cluster
 From the root repository directory:
@@ -116,7 +151,7 @@ The stack initializes:
 * **Nginx Reverse Proxy:** `http://localhost:8000` (load balancing 3 backend instances)
 * **Frontend UI:** `http://localhost:5173`
 * **Redis Engine:** `localhost:6379`
-* **Postgres:** `localhost:5432` (durable tenant registry; the `migrate` service applies Alembic migrations before the backend starts)
+* **Postgres:** Supabase via `DATABASE_URL` in `backend/.env` (durable tenant registry; the `migrate` service applies Alembic migrations before the backend starts)
 
 ### 4. Provision a Client (Durable Registry)
 
@@ -162,16 +197,50 @@ secret valid for 24 hours so in-flight intent tokens are not rejected mid-drop.
 4. Upon reaching the front, you are granted a signed entry ticket and safely redirected to the verified return URL.
 
 ### 2. Fast Pass Priority Flow
-1. Obtain a Fast Pass JWT via `POST /login` with student credentials (`test_user` / `pwd`).
-2. Pass the token as `?token=<JWT>` in the waiting room URL.
-3. You will be placed in the **Fast Queue (50 ops/sec)** and cleared with priority.
+1. **Production/real identity:** the storefront signs the shopper in with Supabase and calls `POST /login` with `Authorization: Bearer <supabase access token>` plus `{"client_id":"org_flash_tix"}`. Bouncer verifies the token and returns a tenant-bound fast-pass JWT.
+2. **Local demo:** call `POST /login` with `{"student_id":"test_user","password":"pwd","client_id":"org_flash_tix"}` (only works while `BOUNCER_DEMO_MODE=true`).
+3. Pass the returned `access_token` as `?token=<JWT>` in the waiting room URL.
+4. You will be placed in the **Fast Queue** and cleared ahead of the standard queue.
 
 ### 3. Tier 3 Holding Pool & Grand Shuffle
 1. Provision a client with Tier 1 + Tier 3 (see "Provision a Client" above) so it gets a tenant `secret_key`.
 2. Users join with an `X-Intent-Token` signed by the client's backend and enter the **Holding Pool (Pending Lottery)**.
 3. Open the **Admin Dashboard** at `http://localhost:5173/admin` and log in (`admin` / `secure_admin_password_2026`).
-4. Enter the `event_id` under the **Tier 3 Grand Shuffle** panel and click **Trigger Grand Shuffle** (or `POST /admin/events/{event_id}/go-live`).
+4. Enter the tenant `client_id` and `event_id` under the **Tier 3 Grand Shuffle** panel and click **Trigger Grand Shuffle** (or `POST /admin/clients/{client_id}/events/{event_id}/go-live`).
 5. All holding pool members are randomized and piped into the live queue with instant WebSocket broadcast notifications.
+
+> **Step 1.7 upgrade note:** queues, holding pools and live flags are now scoped as
+> `{client_id}:{event_id}` (`queue:{client}:{event}:{lane}`, `lottery_pool:{client}:{event}`,
+> `event_active:{client}:{event}`, `metrics:{client}:{event}:*`). Legacy unscoped keys are
+> orphaned, so flush Redis and run `python scripts/tenant_registry.py rebuild-cache` once
+> after upgrading. A tenant may have many drops, but only **one live event at a time**;
+> a second Go-Live returns `already_live`.
+
+> **Step 1.8c upgrade note:** dashboard JWTs are now signed with per-tenant derived keys
+> and carry a `token_version`. Every existing admin/client token is invalidated on deploy
+> (log in again). `POST /admin/clients/{client_id}/revoke-sessions` force-logs-out one tenant.
+
+> **Step 1.9 upgrade note:** entry tickets now carry a `jti` and are redeemable exactly
+> once via `POST /tickets/redeem`. Infrastructure moved to `render.yaml` +
+> `docker-compose.override.yml`, migration `0003` enables RLS with zero policies on the
+> registry tables, and `/health` now reports Redis/Postgres latency plus dispatcher
+> liveness. See **[docs/OPERATIONS.md](docs/OPERATIONS.md)** for the production runbook.
+
+> **Step 1.10 upgrade note:** `POST /login` requires a Supabase access token outside
+> demo mode. `DEV_USERS` (`test_user` / `pwd`) only exist with
+> `BOUNCER_DEMO_MODE=true`. Bouncer stores no shopper PII — only the opaque Supabase
+> `sub` flows into queue sessions and entry tickets.
+
+### 4. Operational endpoints
+
+| Endpoint | Purpose |
+|---|---|
+| `GET /health` | Redis + Postgres latency, dispatcher replica count, build version. `503` when a dependency is down. |
+| `GET /metrics` | Prometheus text. Set `METRICS_TOKEN` to require a Bearer token. |
+| `POST /tickets/redeem` | Verify and consume an entry ticket exactly once (`Bearer <entry_ticket>`). Replays return `409`. |
+
+Every response carries an `X-Request-ID`; production logs are one JSON object per line
+including `request_id`, `method`, `path`, `status`, `duration_ms` and `client_ip`.
 
 ---
 

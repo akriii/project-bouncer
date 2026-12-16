@@ -79,3 +79,5 @@ Thumbs.db
 
 #prevent committing current progress md file
 current-progress.md
+
+docs/

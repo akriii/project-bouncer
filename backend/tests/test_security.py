@@ -9,6 +9,7 @@ backend_dir = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(backend_dir))
 
 from core.config import SECRET_KEY, ADMIN_USERNAME
+from core.jwt_keys import decode_admin_token, encode_admin_token
 from middleware.bot_protection import BotProtection, is_trusted_proxy, resolve_client_ip
 from services.tickets import TicketSigningError, publish_entry_ticket
 
@@ -16,11 +17,14 @@ from services.tickets import TicketSigningError, publish_entry_ticket
 class TestSecurity(unittest.IsolatedAsyncioTestCase):
 
     def test_trusted_proxy_detection(self):
+        # Only explicitly configured proxies are trusted. RFC1918 ranges are not
+        # trusted by default: on Render the peer is always a private load
+        # balancer, but a local RFC1918 peer must not be able to spoof headers.
         self.assertTrue(is_trusted_proxy("127.0.0.1"))
         self.assertTrue(is_trusted_proxy("::1"))
-        self.assertTrue(is_trusted_proxy("172.18.0.2"))
-        self.assertTrue(is_trusted_proxy("10.0.0.5"))
-        self.assertTrue(is_trusted_proxy("192.168.1.100"))
+        self.assertFalse(is_trusted_proxy("172.18.0.2"))
+        self.assertFalse(is_trusted_proxy("10.0.0.5"))
+        self.assertFalse(is_trusted_proxy("192.168.1.100"))
         self.assertFalse(is_trusted_proxy("8.8.8.8"))
         self.assertFalse(is_trusted_proxy("142.250.190.46"))
 
@@ -53,18 +57,21 @@ class TestSecurity(unittest.IsolatedAsyncioTestCase):
         await guard.verify_request(request_browser)
 
     def test_admin_jwt_claims(self):
-        # Admin payload verification
-        payload = {"sub": ADMIN_USERNAME, "type": "admin", "exp": int(time.time()) + 3600}
-        token = jwt.encode(payload, SECRET_KEY, algorithm="HS256")
-        
-        decoded = jwt.decode(token, SECRET_KEY, algorithms=["HS256"])
+        # Admin tokens use their own derived key and audience.
+        token = encode_admin_token(ADMIN_USERNAME)
+        decoded = decode_admin_token(token)
         self.assertEqual(decoded["type"], "admin")
         self.assertEqual(decoded["sub"], ADMIN_USERNAME)
 
-        # Non-admin token should fail type check
-        user_token = jwt.encode({"sub": "student", "type": "user"}, SECRET_KEY, algorithm="HS256")
-        user_decoded = jwt.decode(user_token, SECRET_KEY, algorithms=["HS256"])
-        self.assertNotEqual(user_decoded.get("type"), "admin")
+        # A token signed with the raw global secret must be rejected: the admin
+        # key is HKDF-derived, not the master secret itself.
+        forged = jwt.encode(
+            {"sub": ADMIN_USERNAME, "type": "admin", "exp": int(time.time()) + 3600},
+            SECRET_KEY,
+            algorithm="HS256",
+        )
+        with self.assertRaises(jwt.PyJWTError):
+            decode_admin_token(forged)
 
     def test_client_ticket_verification_with_tenant_secret(self):
         # Simulate ticket signing by worker with tenant's secret
@@ -122,15 +129,45 @@ class TestSecurity(unittest.IsolatedAsyncioTestCase):
         public_request.headers = {"x-real-ip": "1.2.3.4"}
         self.assertEqual(resolve_client_ip(public_request), "8.8.8.8")
 
+        # A private-but-unlisted peer is no longer trusted.
+        unlisted_request = MagicMock()
+        unlisted_request.client = MagicMock(host="172.18.0.2")
+        unlisted_request.headers = {"x-real-ip": "1.2.3.4"}
+        self.assertEqual(resolve_client_ip(unlisted_request), "172.18.0.2")
+
         trusted_request = MagicMock()
-        trusted_request.client = MagicMock(host="172.18.0.2")
+        trusted_request.client = MagicMock(host="127.0.0.1")
         trusted_request.headers = {"x-real-ip": "1.2.3.4"}
         self.assertEqual(resolve_client_ip(trusted_request), "1.2.3.4")
 
         invalid_header = MagicMock()
-        invalid_header.client = MagicMock(host="172.18.0.2")
+        invalid_header.client = MagicMock(host="127.0.0.1")
         invalid_header.headers = {"x-real-ip": "not-an-ip"}
-        self.assertEqual(resolve_client_ip(invalid_header), "172.18.0.2")
+        self.assertEqual(resolve_client_ip(invalid_header), "127.0.0.1")
+
+    def test_x_forwarded_for_uses_rightmost_untrusted_hop(self):
+        from unittest.mock import patch
+        from middleware import bot_protection
+
+        networks = bot_protection._parse_networks("127.0.0.1/32,10.0.0.0/8")
+        with patch.object(bot_protection, "_TRUSTED_NETWORKS", networks):
+            # Peer is the trusted LB; spoofed leftmost value is ignored.
+            request = MagicMock()
+            request.client = MagicMock(host="10.1.1.1")
+            request.headers = {"x-forwarded-for": "9.9.9.9, 203.0.113.5"}
+            self.assertEqual(resolve_client_ip(request), "203.0.113.5")
+
+            # Without a trusted peer the header is ignored entirely.
+            direct = MagicMock()
+            direct.client = MagicMock(host="8.8.8.8")
+            direct.headers = {"x-forwarded-for": "203.0.113.5"}
+            self.assertEqual(resolve_client_ip(direct), "8.8.8.8")
+
+            # All hops trusted falls back to the immediate peer.
+            chain = MagicMock()
+            chain.client = MagicMock(host="10.1.1.1")
+            chain.headers = {"x-forwarded-for": "10.2.2.2"}
+            self.assertEqual(resolve_client_ip(chain), "10.1.1.1")
 
     async def test_ticket_signing_requires_tenant_secret(self):
         mock_redis = AsyncMock()

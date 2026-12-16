@@ -1,7 +1,7 @@
 import unittest
 import sys
 from pathlib import Path
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 import jwt
 from datetime import datetime, timezone
 
@@ -9,6 +9,7 @@ backend_dir = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(backend_dir))
 
 from core.config import SECRET_KEY
+from core.jwt_keys import encode_fast_pass
 
 
 class TestAuth(unittest.IsolatedAsyncioTestCase):
@@ -37,28 +38,31 @@ class TestAuth(unittest.IsolatedAsyncioTestCase):
 
         tc = TestClient(app)
 
-        # Login attempted now (10 hours before start, while window opens 2 hours before) -> REJECTED (400)
-        res_rejected = tc.post("/login", json={
-            "student_id": "test_user",
-            "password": "pwd",
-            "client_id": "client_strict"
-        })
-        self.assertEqual(res_rejected.status_code, 400)
-        self.assertIn("Pre-authentication window is not open yet", res_rejected.json()["detail"])
+        # The test_user/pwd path is demo-only; this test exercises the pre-auth
+        # window logic, so opt into demo mode for the duration.
+        with patch.object(shopper_auth, "demo_mode_enabled", return_value=True):
+            # Login attempted now (10 hours before start, while window opens 2 hours before) -> REJECTED (400)
+            res_rejected = tc.post("/login", json={
+                "student_id": "test_user",
+                "password": "pwd",
+                "client_id": "client_strict"
+            })
+            self.assertEqual(res_rejected.status_code, 400)
+            self.assertIn("Pre-authentication window is not open yet", res_rejected.json()["detail"])
 
-        # Config: Window opens 24 hours before start (now is inside the window) -> ACCEPTED (200)
-        mock_redis.hgetall = AsyncMock(return_value={
-            "tier1_queue": "true",
-            "start_time": future_start_iso,
-            "pre_auth_window_hours": "24"
-        })
-        res_accepted = tc.post("/login", json={
-            "student_id": "test_user",
-            "password": "pwd",
-            "client_id": "client_strict"
-        })
-        self.assertEqual(res_accepted.status_code, 200)
-        self.assertIn("access_token", res_accepted.json())
+            # Config: Window opens 24 hours before start (now is inside the window) -> ACCEPTED (200)
+            mock_redis.hgetall = AsyncMock(return_value={
+                "tier1_queue": "true",
+                "start_time": future_start_iso,
+                "pre_auth_window_hours": "24"
+            })
+            res_accepted = tc.post("/login", json={
+                "student_id": "test_user",
+                "password": "pwd",
+                "client_id": "client_strict"
+            })
+            self.assertEqual(res_accepted.status_code, 200)
+            self.assertIn("access_token", res_accepted.json())
 
     async def test_fast_pass_client_isolation(self):
         from fastapi import FastAPI
@@ -82,11 +86,7 @@ class TestAuth(unittest.IsolatedAsyncioTestCase):
         tc = TestClient(app)
 
         # Fast pass token issued specifically for client_alpha
-        token_alpha = jwt.encode(
-            {"sub": "user_1", "client_id": "client_alpha", "type": "fast_pass"},
-            SECRET_KEY,
-            algorithm="HS256"
-        )
+        token_alpha = encode_fast_pass("client_alpha", "user_1")
 
         # 1. User attempts to use client_alpha token on client_beta -> Stays in standard auth_queue!
         res_cross = tc.post(

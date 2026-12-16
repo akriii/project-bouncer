@@ -4,6 +4,8 @@ import logging
 from fastapi import WebSocket
 import redis.asyncio as redis
 from core.config import REDIS_URL
+from core import redis_keys as keys
+from services import sessions
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -16,29 +18,37 @@ class ConnectionManager:
     def set_redis(self, redis_client):
         self.redis = redis_client
 
-    async def connect(self, session_id: str, websocket: WebSocket, lane: str, client_id: str = "default_client"):
+    async def connect(
+        self,
+        session_id: str,
+        websocket: WebSocket,
+        lane: str,
+        client_id: str = "default_client",
+        event_id: str = keys.EVENT_DEFAULT,
+    ):
         await websocket.accept()
         self.active_connections[session_id] = {
             "ws": websocket,
             "lane": lane,
             "client_id": client_id,
+            "event_id": event_id,
         }
-        try:
-            await self.redis.sadd("bouncer_active_sessions", session_id)
-            await self.redis.sadd(f"bouncer_active_sessions:{client_id}", session_id)
-        except Exception as e:
-            logger.warning(f"Failed to record active session in Redis: {e}")
+        # Liveness is a heartbeat score, not a set membership: a crashed replica
+        # can no longer leave permanent ghost shoppers in the dashboards.
+        await sessions.heartbeat(self.redis, client_id, session_id)
+
+    async def touch(self, session_id: str):
+        """Refresh a connection's heartbeat while the socket stays open."""
+        conn = self.active_connections.get(session_id)
+        if conn:
+            await sessions.heartbeat(self.redis, conn.get("client_id", "default_client"), session_id)
 
     async def disconnect(self, session_id: str):
         client_id = "default_client"
         if session_id in self.active_connections:
             client_id = self.active_connections[session_id].get("client_id", "default_client")
             del self.active_connections[session_id]
-        try:
-            await self.redis.srem("bouncer_active_sessions", session_id)
-            await self.redis.srem(f"bouncer_active_sessions:{client_id}", session_id)
-        except Exception as e:
-            logger.warning(f"Failed to remove active session from Redis: {e}")
+        await sessions.forget(self.redis, client_id, session_id)
 
     async def listen_to_redis(self):
         """Fan out Redis pub/sub messages to connected WebSockets.
@@ -77,41 +87,52 @@ class ConnectionManager:
             except Exception:
                 await self.disconnect(target_session)
 
-        # Queue progress broadcast: decrement position for waiting users in the matching client & lane
+        # Queue progress broadcast: decrement position for waiting users in the
+        # matching client, event and lane. Event scoping matters: two tenants (or
+        # two drops) can share a lane label but never a queue.
         elif msg_type == "queue_progress":
             msg_client = data.get("client_id")
+            msg_event = data.get("event_id")
             lane = data.get("lane")
             progress = data.get("cleared_count", 1)
             stale_sessions = []
             for s_id, conn in list(self.active_connections.items()):
-                if conn.get("lane") == lane:
-                    if not msg_client or conn.get("client_id") == msg_client:
-                        try:
-                            await conn["ws"].send_json({
-                                "status": "waiting",
-                                "progress": progress,
-                            })
-                        except Exception:
-                            stale_sessions.append(s_id)
+                if conn.get("lane") != lane:
+                    continue
+                if msg_client and conn.get("client_id") != msg_client:
+                    continue
+                if msg_event and conn.get("event_id", keys.EVENT_DEFAULT) != msg_event:
+                    continue
+                try:
+                    await conn["ws"].send_json({
+                        "status": "waiting",
+                        "progress": progress,
+                    })
+                except Exception:
+                    stale_sessions.append(s_id)
             for s_id in stale_sessions:
                 await self.disconnect(s_id)
 
         # Event live notification for holding pool users
         elif msg_type == "event_live":
             msg_client = data.get("client_id")
-            event_id = data.get("event_id") or msg_client
+            event_id = data.get("event_id") or keys.EVENT_DEFAULT
             stale_sessions = []
             for s_id, conn in list(self.active_connections.items()):
-                if conn.get("lane") == "holding_pool":
-                    if not msg_client or conn.get("client_id") == msg_client:
-                        try:
-                            await conn["ws"].send_json({
-                                "status": "waiting",
-                                "message": f"Event {event_id} is now live! Entering queue...",
-                                "lane": "auth_queue",
-                            })
-                        except Exception:
-                            stale_sessions.append(s_id)
+                if conn.get("lane") != "holding_pool":
+                    continue
+                if msg_client and conn.get("client_id") != msg_client:
+                    continue
+                if conn.get("event_id", keys.EVENT_DEFAULT) != event_id:
+                    continue
+                try:
+                    await conn["ws"].send_json({
+                        "status": "waiting",
+                        "message": f"Event {event_id} is now live! Entering queue...",
+                        "lane": "auth_queue",
+                    })
+                except Exception:
+                    stale_sessions.append(s_id)
             for s_id in stale_sessions:
                 await self.disconnect(s_id)
 
