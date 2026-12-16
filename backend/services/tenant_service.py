@@ -125,6 +125,7 @@ class TenantService:
         secret = secret_key or generate_secret()
         drop_fields = _default_drop()
         drop_fields.update(self._normalize_drop(drop or {}))
+        drop_fields["event_id"] = ((drop or {}).get("event_id") or "default").strip() or "default"
 
         detail = await self.repository.create_client(
             client_id=client_id,
@@ -138,7 +139,7 @@ class TenantService:
             actor_id,
             "client.created",
             client_id,
-            {"tiers": tiers, "key_prefix": secret_prefix(secret)},
+            {"tiers": tiers, "key_prefix": secret_prefix(secret), "event_id": drop_fields["event_id"]},
             ip,
         )
         await self.refresh(client_id)
@@ -204,6 +205,7 @@ class TenantService:
         client_id: str,
         fields: dict,
         *,
+        event_id: Optional[str] = None,
         actor_type: str = "client",
         actor_id: str = "",
         ip: Optional[str] = None,
@@ -215,17 +217,37 @@ class TenantService:
                 raise TenantNotFoundError(client_id)
             return detail
 
-        detail = await self.repository.update_drop(client_id, normalized)
+        detail = await self.repository.update_drop(client_id, normalized, event_id=event_id)
         await self._audit(
             actor_type,
             actor_id,
             "client.config_updated",
             client_id,
-            {"fields": sorted(normalized)},
+            {"fields": sorted(normalized), "event_id": event_id or ""},
             ip,
         )
         await self.refresh(client_id)
         return detail
+
+    async def bump_token_version(
+        self,
+        client_id: str,
+        *,
+        actor_type: str = "admin",
+        actor_id: str = "",
+        ip: Optional[str] = None,
+    ) -> dict:
+        version = await self.repository.bump_token_version(client_id)
+        await self._audit(
+            actor_type,
+            actor_id,
+            "client.sessions_revoked",
+            client_id,
+            {"token_version": version},
+            ip,
+        )
+        await self.refresh(client_id)
+        return {"client_id": client_id, "token_version": version}
 
     async def rotate_secret(
         self,

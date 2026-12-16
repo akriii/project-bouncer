@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 
+from core.drops import drop_id_for, event_ids_of, select_active_drop
+from core.redis_keys import EVENT_DEFAULT
 from core.tenant_projection import build_config_projection, isoformat
 from repositories.base import TenantExistsError, TenantNotFoundError
 
@@ -23,15 +25,17 @@ def _aware(value: Optional[datetime]) -> Optional[datetime]:
     return value.astimezone(timezone.utc)
 
 
-def _default_drop() -> dict:
+def _default_drop(event_id: str = EVENT_DEFAULT) -> dict:
     return {
         "drop_id": "",
+        "event_id": event_id,
         "redirect_url": "",
         "allowed_origins": "",
         "start_time": None,
         "auto_start": False,
         "process_rate": 20.0,
         "pre_auth_window_hours": 48,
+        "created_at": _now(),
     }
 
 
@@ -56,11 +60,8 @@ class InMemoryTenantRepository:
         previous_valid_until: Optional[datetime] = None,
         rotated_at: Optional[datetime] = None,
         drop: Optional[dict] = None,
+        token_version: int = 1,
     ) -> dict:
-        drop_row = _default_drop()
-        drop_row.update(drop or {})
-        drop_row["drop_id"] = drop_row.get("drop_id") or client_id
-        now = _now()
         self._clients[client_id] = {
             "client_id": client_id,
             "name": name,
@@ -70,15 +71,38 @@ class InMemoryTenantRepository:
             "previous_secret": previous_secret_key,
             "previous_valid_until": _aware(previous_valid_until),
             "rotated_at": _aware(rotated_at),
-            "created_at": now,
-            "updated_at": now,
-            "drop": drop_row,
+            "token_version": int(token_version or 1),
+            "created_at": _now(),
+            "updated_at": _now(),
+            "drops": {},
         }
-        return self._detail(self._clients[client_id])
+        record = self._clients[client_id]
+        drop_fields = dict(drop or {})
+        event_id = (drop_fields.pop("event_id", None) or EVENT_DEFAULT)
+        self._upsert_drop(record, event_id, drop_fields)
+        return self._detail(record)
+
+    def add_drop(self, client_id: str, event_id: str, **fields) -> dict:
+        """Test helper: attach an extra drop/event to a seeded client."""
+        record = self._get(client_id)
+        self._upsert_drop(record, event_id, fields)
+        return self._detail(record)
 
     # ---------------------------------------------------------------- helpers
+    def _upsert_drop(self, record: dict, event_id: str, fields: dict) -> dict:
+        drop = record["drops"].get(event_id)
+        if drop is None:
+            drop = _default_drop(event_id)
+            record["drops"][event_id] = drop
+        drop["drop_id"] = drop_id_for(record["client_id"], event_id)
+        drop.update({k: v for k, v in fields.items() if k != "event_id"})
+        return drop
+
+    def _active_drop(self, record: dict):
+        return select_active_drop(record["drops"].values())
+
     def _config(self, record: dict) -> dict:
-        drop = record["drop"]
+        drop = self._active_drop(record)
         previous_valid_until = record["previous_valid_until"]
         previous_secret = record["previous_secret"]
         if previous_valid_until is not None and previous_valid_until <= _now():
@@ -87,16 +111,20 @@ class InMemoryTenantRepository:
         return build_config_projection(
             tiers=record["tiers"],
             status=record["status"],
-            redirect_url=drop["redirect_url"],
-            allowed_origins=drop["allowed_origins"],
-            start_time=drop["start_time"],
-            auto_start=drop["auto_start"],
-            process_rate=drop["process_rate"],
-            pre_auth_window_hours=drop["pre_auth_window_hours"],
+            redirect_url=drop["redirect_url"] if drop else "",
+            allowed_origins=drop["allowed_origins"] if drop else "",
+            start_time=drop["start_time"] if drop else None,
+            auto_start=drop["auto_start"] if drop else False,
+            process_rate=drop["process_rate"] if drop else 20.0,
+            pre_auth_window_hours=drop["pre_auth_window_hours"] if drop else 48,
             secret_key=record["secret"],
             previous_secret_key=previous_secret,
             previous_valid_until=previous_valid_until,
             cached_at=int(_now().timestamp()),
+            drop_id=drop["drop_id"] if drop else "",
+            event_id=drop["event_id"] if drop else EVENT_DEFAULT,
+            event_ids=event_ids_of(record["drops"].values()),
+            token_version=record["token_version"],
         )
 
     def _detail(self, record: dict) -> dict:
@@ -104,6 +132,7 @@ class InMemoryTenantRepository:
         for key in ("secret_key", "previous_secret_key", "previous_secret_valid_until", "cached_at"):
             detail.pop(key, None)
         secret = record["secret"] or ""
+        drop = self._active_drop(record)
         detail.update(
             {
                 "client_id": record["client_id"],
@@ -116,7 +145,9 @@ class InMemoryTenantRepository:
                 "previous_valid_until": isoformat(record["previous_valid_until"]),
                 "created_at": isoformat(record["created_at"]),
                 "updated_at": isoformat(record["updated_at"]),
-                "drop_id": record["drop"]["drop_id"],
+                "drop_id": drop["drop_id"] if drop else "",
+                "event_id": drop["event_id"] if drop else EVENT_DEFAULT,
+                "event_ids": event_ids_of(record["drops"].values()),
             }
         )
         return detail
@@ -179,9 +210,17 @@ class InMemoryTenantRepository:
         record["updated_at"] = _now()
         return self._detail(record)
 
-    async def update_drop(self, client_id: str, fields: dict) -> dict:
+    async def update_drop(
+        self, client_id: str, fields: dict, event_id: Optional[str] = None
+    ) -> dict:
         record = self._get(client_id)
-        record["drop"].update(fields)
+        fields = {k: v for k, v in fields.items() if k != "event_id"}
+        if event_id:
+            self._upsert_drop(record, event_id, fields)
+        else:
+            drop = self._active_drop(record)
+            target = drop["event_id"] if drop else EVENT_DEFAULT
+            self._upsert_drop(record, target, fields)
         record["updated_at"] = _now()
         return self._detail(record)
 
@@ -195,6 +234,12 @@ class InMemoryTenantRepository:
         record["rotated_at"] = now
         record["updated_at"] = now
         return self._detail(record)
+
+    async def bump_token_version(self, client_id: str) -> int:
+        record = self._get(client_id)
+        record["token_version"] = int(record.get("token_version") or 1) + 1
+        record["updated_at"] = _now()
+        return record["token_version"]
 
     # ----------------------------------------------------------------- audit
     async def record_audit(

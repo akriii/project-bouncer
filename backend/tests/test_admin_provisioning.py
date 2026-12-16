@@ -184,7 +184,7 @@ class TestAdminProvisioning(unittest.IsolatedAsyncioTestCase):
             {
                 "type": "pre_cart_intent",
                 "client_id": "org_rotate",
-                "event_id": "drop_1",
+                "event_id": "default",
                 "jti": "grace-nonce",
             },
             old_secret,

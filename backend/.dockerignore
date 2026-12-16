@@ -1,0 +1,21 @@
+# Never copy local secrets or development artefacts into the production image.
+.env
+.env.*
+!.env.example
+
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+.venv/
+venv/
+env/
+
+tests/
+.git/
+.gitignore
+Dockerfile
+*.md

@@ -1,33 +1,23 @@
 import sys
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
-import jwt
-import time
 
 # Ensure backend root is on the path for all tests
 backend_dir = Path(__file__).resolve().parent.parent
 if str(backend_dir) not in sys.path:
     sys.path.insert(0, str(backend_dir))
 
-from core.config import SECRET_KEY
+from core.jwt_keys import encode_admin_token, encode_client_token
 
 
 def make_admin_token():
     """Generate a valid admin JWT token for testing."""
-    return jwt.encode(
-        {"sub": "admin", "type": "admin", "exp": int(time.time()) + 3600},
-        SECRET_KEY,
-        algorithm="HS256",
-    )
+    return encode_admin_token("admin")
 
 
-def make_client_token(client_id: str):
+def make_client_token(client_id: str, token_version: int = 1):
     """Generate a valid client JWT token for testing."""
-    return jwt.encode(
-        {"sub": client_id, "client_id": client_id, "type": "client"},
-        SECRET_KEY,
-        algorithm="HS256",
-    )
+    return encode_client_token(client_id, token_version=token_version)
 
 
 def make_mock_redis(**overrides):

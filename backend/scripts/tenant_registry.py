@@ -51,6 +51,7 @@ def migrate() -> None:
 def _drop_from_config(cfg: dict) -> dict:
     start_time = cfg.get("start_time") or None
     return {
+        "event_id": (cfg.get("event_id") or "default").strip() or "default",
         "redirect_url": cfg.get("redirect_url", "") or "",
         "allowed_origins": cfg.get("allowed_origins", "") or "",
         "start_time": to_utc_datetime(start_time) if start_time else None,

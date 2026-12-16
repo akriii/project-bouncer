@@ -36,6 +36,10 @@ def build_config_projection(
     previous_secret_key: Optional[str] = None,
     previous_valid_until: Optional[datetime] = None,
     cached_at: Optional[int] = None,
+    drop_id: str = "",
+    event_id: str = "default",
+    event_ids: Optional[list[str]] = None,
+    token_version: int = 1,
 ) -> dict[str, str]:
     selected = set(tiers or ())
     projection: dict[str, str] = {
@@ -53,6 +57,10 @@ def build_config_projection(
             "secret_key": secret_key or "",
             "previous_secret_key": previous_secret_key or "",
             "previous_secret_valid_until": isoformat(previous_valid_until),
+            "drop_id": drop_id or "",
+            "event_id": event_id or "default",
+            "event_ids": ",".join(event_ids or [event_id or "default"]),
+            "token_version": str(int(token_version or 1)),
         }
     )
     if cached_at is not None:

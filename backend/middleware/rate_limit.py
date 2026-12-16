@@ -8,6 +8,7 @@ import time
 from fastapi import HTTPException, Request, status
 
 from middleware.bot_protection import resolve_client_ip
+from core import redis_keys as keys
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -28,7 +29,7 @@ async def enforce_login_rate_limit(
     """
     client_ip = resolve_client_ip(request)
     bucket = int(time.time()) // window_seconds
-    key = f"login_rate:{scope}:{client_ip}:{bucket}"
+    key = keys.login_rate(scope, client_ip, bucket)
 
     try:
         count = await redis_client.incr(key)

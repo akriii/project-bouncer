@@ -9,6 +9,7 @@ backend_dir = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(backend_dir))
 
 from core.config import SECRET_KEY
+from tests.conftest import make_client_token
 
 
 class TestClientDashboard(unittest.IsolatedAsyncioTestCase):
@@ -62,6 +63,9 @@ class TestClientDashboard(unittest.IsolatedAsyncioTestCase):
         mock_redis.publish = AsyncMock()
         mock_redis.set = AsyncMock()
         mock_redis.smembers = AsyncMock(return_value={"user-alpha"})
+        mock_redis.zcount = AsyncMock(return_value=0)
+        mock_redis.zadd = AsyncMock()
+        mock_redis.zrem = AsyncMock()
         app.state.redis = mock_redis
 
         test_client = TestClient(app)
@@ -94,10 +98,10 @@ class TestClientDashboard(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(update_res.json()["process_rate"], 50.0)
         self.assertFalse(update_res.json()["auto_start"])
 
-        # 5. Emergency Flush - Flushes ONLY own queue: queue:org_sneakers:auth_queue
+        # 5. Emergency Flush - Flushes ONLY own event queue
         flush_res = test_client.post("/client/flush/auth_queue", headers=auth_headers)
         self.assertEqual(flush_res.status_code, 200)
-        mock_redis.delete.assert_awaited_with("queue:org_sneakers:auth_queue")
+        mock_redis.delete.assert_awaited_with("queue:org_sneakers:default:auth_queue")
 
         # 6. Client Metrics
         metrics_res = test_client.get("/client/metrics", headers=auth_headers)
@@ -125,7 +129,7 @@ class TestClientDashboard(unittest.IsolatedAsyncioTestCase):
         mock_redis.get = AsyncMock(return_value="false")
         app.state.redis = mock_redis
 
-        token = jwt.encode({"sub": "client_drop", "client_id": "client_drop", "type": "client"}, SECRET_KEY, algorithm="HS256")
+        token = make_client_token("client_drop")
         headers = {"Authorization": f"Bearer {token}"}
         tc = TestClient(app)
 
@@ -172,7 +176,7 @@ class TestClientDashboard(unittest.IsolatedAsyncioTestCase):
         mock_redis.get = AsyncMock(return_value="false")
         app.state.redis = mock_redis
 
-        token = jwt.encode({"sub": "org_cfg", "client_id": "org_cfg", "type": "client"}, SECRET_KEY, algorithm="HS256")
+        token = make_client_token("org_cfg")
         headers = {"Authorization": f"Bearer {token}"}
         tc = TestClient(app)
 

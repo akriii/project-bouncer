@@ -19,6 +19,7 @@ from sqlalchemy import (
     Numeric,
     String,
     Text,
+    UniqueConstraint,
     func,
 )
 from sqlalchemy.dialects.postgresql import JSONB
@@ -96,6 +97,9 @@ class ClientCredential(Base):
         DateTime(timezone=True), nullable=True
     )
     rotated_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    token_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, server_default=func.now()
     )
@@ -105,13 +109,16 @@ class ClientCredential(Base):
 
 class Drop(Base):
     __tablename__ = "drops"
+    __table_args__ = (UniqueConstraint("client_id", "event_id", name="uq_drops_client_event"),)
 
-    drop_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    drop_id: Mapped[str] = mapped_column(String(160), primary_key=True)
     client_id: Mapped[str] = mapped_column(
         String(128),
         ForeignKey("clients.client_id", ondelete="CASCADE"),
         nullable=False,
-        unique=True,
+    )
+    event_id: Mapped[str] = mapped_column(
+        String(64), nullable=False, default="default", server_default="default"
     )
     redirect_url: Mapped[str] = mapped_column(
         String(2048), nullable=False, default="", server_default=""

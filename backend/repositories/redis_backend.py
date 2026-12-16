@@ -62,6 +62,12 @@ class RedisTenantRepository:
                 "created_at": cfg.get("created_at", ""),
                 "updated_at": cfg.get("updated_at", ""),
                 "drop_id": cfg.get("drop_id", client_id),
+                "event_id": cfg.get("event_id") or "default",
+                "event_ids": [
+                    part
+                    for part in (cfg.get("event_ids") or "default").split(",")
+                    if part
+                ],
             }
         )
         return detail
@@ -109,6 +115,8 @@ class RedisTenantRepository:
         if await self.get_config(client_id) is not None:
             raise TenantExistsError(f"Client {client_id!r} already exists")
 
+        event_id = (drop.get("event_id") or "default").strip() or "default"
+
         mapping = build_config_projection(
             tiers=tiers,
             status="active",
@@ -119,11 +127,14 @@ class RedisTenantRepository:
             process_rate=drop.get("process_rate", 20.0),
             pre_auth_window_hours=drop.get("pre_auth_window_hours", 48),
             secret_key=secret_key,
+            drop_id=drop.get("drop_id") or f"{client_id}:{event_id}",
+            event_id=event_id,
+            event_ids=[event_id],
+            token_version=1,
         )
         mapping.update(
             {
                 "name": name or "",
-                "drop_id": client_id,
                 "created_at": _now_iso(),
                 "updated_at": _now_iso(),
             }
@@ -160,12 +171,24 @@ class RedisTenantRepository:
         await self._write(client_id, mapping)
         return await self.get_detail(client_id)
 
-    async def update_drop(self, client_id: str, fields: dict) -> dict:
-        if await self.get_config(client_id) is None:
+    async def update_drop(
+        self, client_id: str, fields: dict, event_id: Optional[str] = None
+    ) -> dict:
+        cfg = await self.get_config(client_id)
+        if cfg is None:
             raise TenantNotFoundError(client_id)
 
         mapping = {}
+        if event_id:
+            mapping["event_id"] = event_id
+            known = [part for part in (cfg.get("event_ids") or "").split(",") if part]
+            if event_id not in known:
+                known.append(event_id)
+                mapping["event_ids"] = ",".join(known)
+
         for key, value in fields.items():
+            if key == "event_id":
+                continue
             if key == "start_time":
                 mapping[key] = isoformat(value) if isinstance(value, datetime) else (value or "")
             elif key == "auto_start":
@@ -174,6 +197,16 @@ class RedisTenantRepository:
                 mapping[key] = str(value)
         await self._write(client_id, mapping)
         return await self.get_detail(client_id)
+
+    async def bump_token_version(self, client_id: str) -> int:
+        if await self.get_config(client_id) is None:
+            raise TenantNotFoundError(client_id)
+        try:
+            return int(await self.redis.hincrby(f"config:{client_id}", "token_version", 1))
+        except Exception:
+            current = int((await self.get_config(client_id)).get("token_version") or 1) + 1
+            await self._write(client_id, {"token_version": str(current)})
+            return current
 
     async def rotate_secret(self, client_id: str, new_secret: str) -> dict:
         cfg = await self.get_config(client_id)

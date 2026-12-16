@@ -8,17 +8,22 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from core.config import DATABASE_URL, REDIS_URL, validate_runtime_secrets
+from core.config import CORS_ORIGINS, DATABASE_URL, REDIS_URL, validate_runtime_secrets
 from core.crypto import validate_encryption_key
+from core.logging_config import configure_logging
 from core.tiers import demo_mode_enabled
 from db.session import dispose as dispose_database, init_engine, ping as ping_database, session_factory
+from middleware.observability import RequestContextMiddleware
 from repositories.postgres import PostgresTenantRepository
 from repositories.redis_backend import RedisTenantRepository
 from services.tenant_service import TenantService, ensure_demo_client
 from services.worker import run_multi_tenant_dispatcher
 from services.scheduler import run_auto_start_scheduler
 from services.connection_manager import manager
-from routers import shopper_auth, queue, waiting_room, admin, client
+from services.sessions import run_session_reconciler
+from routers import shopper_auth, queue, waiting_room, admin, client, ops
+
+configure_logging()
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -101,13 +106,23 @@ async def lifespan(app: FastAPI):
     dispatcher_task = asyncio.create_task(run_multi_tenant_dispatcher(tenant_service))
     scheduler_task = asyncio.create_task(run_auto_start_scheduler(app.state.redis, tenant_service))
     listener_task = asyncio.create_task(manager.listen_to_redis())
+    reconciler_task = asyncio.create_task(
+        run_session_reconciler(app.state.redis, tenant_service)
+    )
 
     yield
 
     listener_task.cancel()
     dispatcher_task.cancel()
     scheduler_task.cancel()
-    await asyncio.gather(dispatcher_task, scheduler_task, listener_task, return_exceptions=True)
+    reconciler_task.cancel()
+    await asyncio.gather(
+        dispatcher_task,
+        scheduler_task,
+        listener_task,
+        reconciler_task,
+        return_exceptions=True,
+    )
     await app.state.redis.aclose()
     if DATABASE_URL:
         await dispose_database()
@@ -136,40 +151,23 @@ async def database_exception_handler(request: Request, exc: SQLAlchemyError):
     )
 
 
-@app.get("/health")
-async def health(request: Request):
-    payload = {"status": "ok", "redis": "up"}
-    try:
-        await request.app.state.redis.ping()
-    except Exception as exc:
-        logger.error("Health check failed: %s", exc)
-        return JSONResponse(
-            status_code=503,
-            content={"status": "unhealthy", "redis": "down", "database": "unknown"},
-        )
-
-    if DATABASE_URL:
-        try:
-            await ping_database()
-            payload["database"] = "up"
-        except Exception as exc:
-            logger.error("Database health check failed: %s", exc)
-            return JSONResponse(
-                status_code=503,
-                content={"status": "unhealthy", "redis": "up", "database": "down"},
-            )
-
-    return payload
-
-
 app.add_middleware(
     CORSMiddleware,
     allow_origin_regex=r"https?://(localhost|127\.0\.0\.1)(:\d+)?",
-    allow_origins=["http://localhost:5173", "http://localhost:5174", "http://localhost:8001"],
+    allow_origins=[
+        "http://localhost:5173",
+        "http://localhost:5174",
+        "http://localhost:8001",
+        *CORS_ORIGINS,
+    ],
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Added last so it wraps CORS and exception handling: every response (including
+# 500s) carries a request id and is counted exactly once.
+app.add_middleware(RequestContextMiddleware)
 
 # Connect all the separated routing files to the main app
 app.include_router(shopper_auth.router)
@@ -177,3 +175,4 @@ app.include_router(queue.router)
 app.include_router(waiting_room.router)
 app.include_router(admin.router)
 app.include_router(client.router)
+app.include_router(ops.router)

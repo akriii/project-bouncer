@@ -1,7 +1,6 @@
 import json
 import unittest
 import sys
-import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 import jwt
@@ -9,7 +8,7 @@ import jwt
 backend_dir = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(backend_dir))
 
-from core.config import SECRET_KEY
+from tests.conftest import make_admin_token
 
 
 class TestAdmin(unittest.IsolatedAsyncioTestCase):
@@ -30,7 +29,12 @@ class TestAdmin(unittest.IsolatedAsyncioTestCase):
                 return {"client_alpha", "client_beta"}
             return {"user-1", "user-2"}
 
+        async def zcount(key, low, high):
+            # Live-session counts come from the per-client heartbeat ZSET.
+            return 5 if str(key) == "active_sessions:client_alpha" else 0
+
         mock_redis.smembers = AsyncMock(side_effect=smembers)
+        mock_redis.zcount = AsyncMock(side_effect=zcount)
         mock_pipeline = MagicMock()
         mock_pipeline.execute = AsyncMock(return_value=True)
         mock_redis.pipeline = MagicMock(return_value=mock_pipeline)
@@ -61,13 +65,7 @@ class TestAdmin(unittest.IsolatedAsyncioTestCase):
 
         client = TestClient(app)
 
-        # Admin token
-        admin_token = jwt.encode(
-            {"sub": "admin", "type": "admin", "exp": int(time.time()) + 3600},
-            SECRET_KEY,
-            algorithm="HS256"
-        )
-        headers = {"Authorization": f"Bearer {admin_token}"}
+        headers = {"Authorization": f"Bearer {make_admin_token()}"}
 
         # 1. Platform Metrics (Total clients, tier breakdown, active drops)
         metrics_res = client.get("/admin/metrics", headers=headers)
@@ -89,10 +87,11 @@ class TestAdmin(unittest.IsolatedAsyncioTestCase):
         flush_res = client.post("/admin/flush/fast_lane", headers=headers)
         self.assertEqual(flush_res.status_code, 404)
 
-        # 4. Go-live Grand Shuffle
-        golive_res = client.post("/admin/events/drop_999/go-live", headers=headers)
+        # 4. Go-live Grand Shuffle, tenant + event scoped
+        golive_res = client.post("/admin/clients/client_alpha/go-live", headers=headers)
         self.assertEqual(golive_res.status_code, 200)
         self.assertEqual(golive_res.json()["status"], "success")
+        self.assertEqual(golive_res.json()["event_id"], "default")
         self.assertEqual(golive_res.json()["users_shuffled"], 2)
         self.assertEqual(golive_res.json()["users_queued"], 2)
         self.assertEqual(golive_res.json()["users_released"], 0)
@@ -105,7 +104,16 @@ class TestAdmin(unittest.IsolatedAsyncioTestCase):
         app = FastAPI()
         app.include_router(admin.router)
         mock_redis = AsyncMock()
-        mock_redis.smembers = AsyncMock(return_value={"user-queue", "user-direct"})
+
+        async def smembers(key):
+            key = str(key)
+            if key == "lottery_pool:org_queue:default":
+                return {"user-queue"}
+            if key == "lottery_pool:org_direct:default":
+                return {"user-direct"}
+            return set()
+
+        mock_redis.smembers = AsyncMock(side_effect=smembers)
         mock_pipeline = MagicMock()
         mock_pipeline.execute = AsyncMock(return_value=True)
         mock_redis.pipeline = MagicMock(return_value=mock_pipeline)
@@ -118,7 +126,7 @@ class TestAdmin(unittest.IsolatedAsyncioTestCase):
 
         sessions = {
             "user-queue": {"client_id": "org_queue"},
-            "user-direct": {"client_id": "org_direct", "event_id": "drop_999"},
+            "user-direct": {"client_id": "org_direct", "event_id": "default"},
         }
         configs = {
             "org_queue": {"tier1_queue": "true", "tier3_lottery": "true"},
@@ -136,23 +144,24 @@ class TestAdmin(unittest.IsolatedAsyncioTestCase):
         mock_redis.hgetall = AsyncMock(side_effect=hgetall)
         app.state.redis = mock_redis
 
-        admin_token = jwt.encode(
-            {"sub": "admin", "type": "admin", "exp": int(time.time()) + 3600},
-            SECRET_KEY,
-            algorithm="HS256",
-        )
         client = TestClient(app)
-        res = client.post(
-            "/admin/events/drop_999/go-live",
-            headers={"Authorization": f"Bearer {admin_token}"},
-        )
-        self.assertEqual(res.status_code, 200)
-        self.assertEqual(res.json()["users_queued"], 1)
-        self.assertEqual(res.json()["users_released"], 1)
+        headers = {"Authorization": f"Bearer {make_admin_token()}"}
+
+        # Tier 1 tenant: users are queued, not released.
+        queued = client.post("/admin/clients/org_queue/go-live", headers=headers)
+        self.assertEqual(queued.status_code, 200)
+        self.assertEqual(queued.json()["users_queued"], 1)
+        self.assertEqual(queued.json()["users_released"], 0)
         self.assertEqual(
             mock_pipeline.rpush.call_args[0],
-            ("queue:org_queue:auth_queue", "user-queue"),
+            ("queue:org_queue:default:auth_queue", "user-queue"),
         )
+
+        # Non-Tier-1 tenant: users get a signed entry ticket instead.
+        direct = client.post("/admin/clients/org_direct/go-live", headers=headers)
+        self.assertEqual(direct.status_code, 200)
+        self.assertEqual(direct.json()["users_queued"], 0)
+        self.assertEqual(direct.json()["users_released"], 1)
         ticket_body = json.loads(mock_redis.setex.await_args.args[2])
         ticket = jwt.decode(ticket_body["entry_ticket"], "direct-secret", algorithms=["HS256"])
         self.assertEqual(ticket["client_id"], "org_direct")

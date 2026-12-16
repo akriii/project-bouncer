@@ -8,6 +8,7 @@ from typing import Optional
 from sqlalchemy import select
 
 from core.crypto import decrypt_secret, encrypt_secret, secret_prefix
+from core.drops import drop_id_for, event_ids_of, select_active_drop
 from core.tenant_projection import build_config_projection, isoformat
 from db.models import AuditLog, Client, ClientCredential, ClientTier, Drop
 from repositories.base import TenantExistsError, TenantNotFoundError
@@ -53,7 +54,7 @@ class PostgresTenantRepository:
             else:
                 previous_valid_until = None
 
-        drop = client.drops[0] if client.drops else None
+        drop = select_active_drop(client.drops)
         return build_config_projection(
             tiers=[t.tier for t in client.tiers],
             status=client.status,
@@ -67,6 +68,10 @@ class PostgresTenantRepository:
             previous_secret_key=previous_secret,
             previous_valid_until=previous_valid_until,
             cached_at=int(_now().timestamp()),
+            drop_id=drop.drop_id if drop else "",
+            event_id=(drop.event_id if drop else "default"),
+            event_ids=event_ids_of(client.drops),
+            token_version=(creds.token_version if creds else 1),
         )
 
     @classmethod
@@ -76,7 +81,7 @@ class PostgresTenantRepository:
             detail.pop(key, None)
 
         creds = client.credentials
-        drop = client.drops[0] if client.drops else None
+        drop = select_active_drop(client.drops)
         detail.update(
             {
                 "client_id": client.client_id,
@@ -90,6 +95,7 @@ class PostgresTenantRepository:
                 "created_at": isoformat(client.created_at),
                 "updated_at": isoformat(client.updated_at),
                 "drop_id": drop.drop_id if drop else "",
+                "event_ids": event_ids_of(client.drops),
             }
         )
         return detail
@@ -133,13 +139,22 @@ class PostgresTenantRepository:
             if existing is not None:
                 raise TenantExistsError(f"Client {client_id!r} already exists")
 
+            event_id = (drop.get("event_id") or "default").strip() or "default"
+            drop_fields = {k: v for k, v in drop.items() if k != "event_id"}
+
             client = Client(client_id=client_id, name=name or "", status="active")
             client.tiers = [ClientTier(tier=tier) for tier in sorted(set(tiers))]
             client.credentials = ClientCredential(
                 secret_encrypted=encrypt_secret(secret_key) if secret_key else None,
                 secret_prefix=secret_prefix(secret_key),
             )
-            client.drops = [Drop(drop_id=client_id, **drop)]
+            client.drops = [
+                Drop(
+                    drop_id=drop_id_for(client_id, event_id),
+                    event_id=event_id,
+                    **drop_fields,
+                )
+            ]
             session.add(client)
             await session.commit()
 
@@ -179,16 +194,28 @@ class PostgresTenantRepository:
             client = await self._load(session, client_id)
             return self._detail_from_client(client)
 
-    async def update_drop(self, client_id: str, fields: dict) -> dict:
+    async def update_drop(
+        self, client_id: str, fields: dict, event_id: Optional[str] = None
+    ) -> dict:
         async with self._session_factory() as session:
             client = await self._load(session, client_id)
             if client is None:
                 raise TenantNotFoundError(client_id)
 
-            drop = client.drops[0] if client.drops else None
-            if drop is None:
-                drop = Drop(drop_id=client_id)
-                client.drops.append(drop)
+            fields = {k: v for k, v in fields.items() if k != "event_id"}
+
+            if event_id:
+                drop = next((d for d in client.drops if d.event_id == event_id), None)
+                if drop is None:
+                    drop = Drop(drop_id=drop_id_for(client_id, event_id), event_id=event_id)
+                    client.drops.append(drop)
+            else:
+                drop = select_active_drop(client.drops)
+                if drop is None:
+                    drop = Drop(
+                        drop_id=drop_id_for(client_id, "default"), event_id="default"
+                    )
+                    client.drops.append(drop)
 
             for key, value in fields.items():
                 setattr(drop, key, value)
@@ -219,6 +246,19 @@ class PostgresTenantRepository:
             await session.commit()
             client = await self._load(session, client_id)
             return self._detail_from_client(client)
+
+    async def bump_token_version(self, client_id: str) -> int:
+        async with self._session_factory() as session:
+            client = await self._load(session, client_id)
+            if client is None:
+                raise TenantNotFoundError(client_id)
+            creds = client.credentials
+            if creds is None:
+                creds = ClientCredential(client_id=client_id)
+                client.credentials = creds
+            creds.token_version = int(creds.token_version or 1) + 1
+            await session.commit()
+            return creds.token_version
 
     # ---------------------------------------------------------------- audit
     async def record_audit(

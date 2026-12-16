@@ -1,3 +1,4 @@
+import logging
 import uuid
 from typing import Optional
 from urllib.parse import urlparse
@@ -5,16 +6,22 @@ from fastapi import APIRouter, Depends, Request, HTTPException, Header
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 import jwt
 
-from core.config import SECRET_KEY
+from core import redis_keys as keys
 from core.client_config import is_live_value, is_suspended, tenant_secret, tenant_secret_candidates
+from core.events import resolve_event_id
+from core.jwt_keys import decode_fast_pass
 from core.tiers import has_tier, resolve_tiers
 from core.schemas import JoinRequest
 from middleware.bot_protection import BotProtection
 from services.tenant_context import get_tenant_service
 from services.tickets import publish_entry_ticket
 
+logger = logging.getLogger("uvicorn.error")
+
 router = APIRouter()
 security = HTTPBearer(auto_error=False)
+
+SESSION_TTL_SECONDS = 3600
 
 
 def is_safe_return_url(return_url: str, allowed_origins_str: Optional[str]) -> bool:
@@ -22,16 +29,16 @@ def is_safe_return_url(return_url: str, allowed_origins_str: Optional[str]) -> b
         parsed = urlparse(return_url)
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             return False
-        
+
         # Local development defaults
         if not allowed_origins_str:
             hostname = parsed.hostname or ""
             return hostname in ("localhost", "127.0.0.1")
-        
+
         allowed_list = [o.strip().lower() for o in allowed_origins_str.split(",") if o.strip()]
         target_origin = f"{parsed.scheme}://{parsed.netloc}".lower()
         target_host = (parsed.hostname or "").lower()
-        
+
         return any(
             allowed == target_origin or allowed == target_host or allowed == "*"
             for allowed in allowed_list
@@ -48,7 +55,7 @@ async def join_queue(
     credentials: HTTPAuthorizationCredentials = Depends(security),
 ):
     redis = request.app.state.redis
-    
+
     # 1. PARSE REQUEST DATA
     if body is None:
         try:
@@ -60,7 +67,7 @@ async def join_queue(
     client_id = body.client_id
     session_id = str(uuid.uuid4())
     tenant_service = get_tenant_service(request)
-    
+
     # 2. FETCH CLIENT SUBSCRIPTION CONFIGURATION (Redis projection; Postgres on miss)
     client_config = await tenant_service.get_config(client_id) or {}
     if not client_config and client_id != "default_client":
@@ -93,7 +100,8 @@ async def join_queue(
         await bot_guard.verify_request(request, client_id=client_id)
 
     # 5. TIER 3: JWT INTENT & LOTTERY (If Subscribed)
-    event_id = None
+    requested_event: Optional[str] = body.event_id
+    user_id: Optional[str] = None
 
     if has_tier(tiers, "tier3_lottery"):
         if not x_intent_token:
@@ -123,6 +131,9 @@ async def join_queue(
         if intent_payload.get("type") != "pre_cart_intent":
             raise HTTPException(status_code=403, detail="Invalid token type.")
 
+        # The store's own authenticated user reference travels with the intent.
+        user_id = intent_payload.get("sub") or intent_payload.get("user_id")
+
         # Tenant binding is mandatory. A token without client_id must never
         # be accepted on behalf of an arbitrary tenant.
         if intent_payload.get("client_id") != client_id:
@@ -133,31 +144,43 @@ async def join_queue(
         jti = intent_payload.get("jti")
         if not jti:
             raise HTTPException(status_code=403, detail="Intent Token is missing a nonce (jti).")
-        is_fresh = await redis.set(f"intent_jti:{jti}", "1", ex=3600, nx=True)
+        is_fresh = await redis.set(keys.intent_jti(jti), "1", ex=3600, nx=True)
         if not is_fresh:
             raise HTTPException(status_code=403, detail="Intent Token has already been used.")
 
-        event_id = intent_payload.get("event_id")
+        # The token names the drop it was issued for. Without this check any
+        # tenant could inject shoppers into another tenant's pool by signing an
+        # arbitrary event label (Step 1.7 cross-tenant fix).
+        requested_event = intent_payload.get("event_id") or requested_event
 
-        # Check Lottery vs Live Queue (client drop status)
-        is_live = await redis.get(f"event_active:{client_id}")
-        if not is_live_value(is_live) and event_id:
-            is_live = await redis.get(f"event_active:{event_id}")
+    # 5a. EVENT RESOLUTION. An event_id is tenant-scoped: it must be one of this
+    # client's own drops (or the implicit ``default``).
+    try:
+        event_id = resolve_event_id(client_config, requested_event)
+    except ValueError:
+        raise HTTPException(status_code=403, detail="Intent Token names an event that is not yours.")
 
-        if not is_live_value(is_live):
+    session_fields = {
+        "client_id": client_id,
+        "event_id": event_id,
+        "return_to": return_to,
+    }
+    if user_id:
+        session_fields["user_id"] = user_id
+
+    # 6. LOTTERY vs LIVE QUEUE for Tier 3 shoppers who arrived before Go-Live.
+    if has_tier(tiers, "tier3_lottery"):
+        is_live = is_live_value(await redis.get(keys.event_active(client_id, event_id)))
+
+        if not is_live:
             lane = "holding_pool"
-            await redis.sadd(f"lottery_pool:{client_id}", session_id)
-            if event_id and event_id != client_id:
-                await redis.sadd(f"lottery_pool:{event_id}", session_id)
-            
-            session_data = {
-                "client_id": client_id,
-                "lane": lane,
-                "event_id": event_id or "",
-                "return_to": return_to
-            }
-            await redis.hset(f"session:{session_id}", mapping=session_data)
-            await redis.expire(f"session:{session_id}", 3600)
+            await redis.sadd(keys.lottery_pool(client_id, event_id), session_id)
+
+            await redis.hset(
+                keys.session(session_id),
+                mapping={**session_fields, "lane": lane},
+            )
+            await redis.expire(keys.session(session_id), SESSION_TTL_SECONDS)
 
             return {
                 "session_id": session_id,
@@ -170,60 +193,56 @@ async def join_queue(
                 "tiers": tiers,
             }
 
-    # 6. TIER 1: WAITING ROOM. Fast pass is part of this queue, not a separate product.
+    # 7. TIER 1: WAITING ROOM. Fast pass is part of this queue, not a separate product.
     if has_tier(tiers, "tier1_queue"):
         lane = "auth_queue"
         if credentials:
-            try:
-                payload = jwt.decode(credentials.credentials, SECRET_KEY, algorithms=["HS256"])
-                if payload.get("type") == "fast_pass":
-                    # Tenant isolation: a fast pass is only valid for the exact
-                    # client it was issued for. Missing client_id is rejected.
-                    if payload.get("client_id") == client_id:
-                        lane = "fast_lane"
-            except jwt.PyJWTError:
-                pass
+            # Fast-pass JWTs are signed with a tenant-derived key, so a token
+            # from another tenant can never place a shopper in this lane.
+            fast_pass = decode_fast_pass(credentials.credentials, client_id)
+            if fast_pass:
+                lane = "fast_lane"
+                # Carry the shopper's verified identity through the session so
+                # the entry ticket can name it without storing PII in Postgres.
+                user_id = fast_pass.get("sub") or user_id
+                session_fields["user_id"] = user_id
 
-        session_data = {
-            "client_id": client_id,
-            "lane": lane,
-            "event_id": event_id or "",
-            "return_to": return_to,
-        }
-        await redis.hset(f"session:{session_id}", mapping=session_data)
-        await redis.expire(f"session:{session_id}", 3600)
-        position = await redis.rpush(f"queue:{client_id}:{lane}", session_id)
+        await redis.hset(
+            keys.session(session_id),
+            mapping={**session_fields, "lane": lane},
+        )
+        await redis.expire(keys.session(session_id), SESSION_TTL_SECONDS)
+        position = await redis.rpush(keys.queue(client_id, event_id, lane), session_id)
         return {
             "session_id": session_id,
             "lane": lane,
             "access": "queue",
             "initial_position": position,
+            "event_id": event_id,
             "client_id": client_id,
             "validated_return_to": return_to,
             "tiers": tiers,
         }
 
-    # 7. SUBSCRIPTION WITHOUT THE WAITING ROOM. Shield and/or a live lottery already ran.
+    # 8. SUBSCRIPTION WITHOUT THE WAITING ROOM. Shield and/or a live lottery already ran.
     if not tenant_secret(client_config, client_id, purpose="jwt"):
         raise HTTPException(
             status_code=503,
             detail="Client signing secret is not configured for ticket issuance.",
         )
 
-    session_data = {
-        "client_id": client_id,
-        "lane": "direct",
-        "event_id": event_id or "",
-        "return_to": return_to,
-    }
-    await redis.hset(f"session:{session_id}", mapping=session_data)
-    await redis.expire(f"session:{session_id}", 3600)
+    await redis.hset(
+        keys.session(session_id),
+        mapping={**session_fields, "lane": "direct"},
+    )
+    await redis.expire(keys.session(session_id), SESSION_TTL_SECONDS)
     entry_ticket = await publish_entry_ticket(redis, session_id, tenant_service)
     return {
         "session_id": session_id,
         "lane": "direct",
         "access": "direct",
         "entry_ticket": entry_ticket,
+        "event_id": event_id,
         "client_id": client_id,
         "validated_return_to": return_to,
         "tiers": tiers,

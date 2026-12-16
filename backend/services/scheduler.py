@@ -2,6 +2,7 @@ import asyncio
 import logging
 from typing import Optional
 from datetime import datetime, timezone
+from core import redis_keys as keys
 from core.client_config import auto_start_enabled, pre_auth_window_hours
 from core.time_utils import parse_start_time
 from core.utils import parse_bool
@@ -80,11 +81,14 @@ async def run_auto_start_scheduler(redis_client, tenant_service, sync_interval_s
             now_ts = datetime.now(timezone.utc).timestamp()
 
             for client_id in client_set:
-                is_live = await redis_client.get(f"event_active:{client_id}")
+                cfg = await tenant_service.get_config(client_id) or {}
+
+                # Only the client's active drop can auto-start. A stale live flag
+                # on a different event can no longer suppress this drop forever.
+                event_id = cfg.get("event_id") or keys.EVENT_DEFAULT
+                is_live = await redis_client.get(keys.event_active(client_id, event_id))
                 if parse_bool(is_live, default=False):
                     continue
-
-                cfg = await tenant_service.get_config(client_id) or {}
 
                 if not auto_start_enabled(cfg):
                     continue
@@ -96,9 +100,12 @@ async def run_auto_start_scheduler(redis_client, tenant_service, sync_interval_s
                 try:
                     target_ts = parse_start_time(start_time_val)
                     if now_ts >= target_ts:
-                        print(f"🎯 AUTO-TRIGGERING GRAND SHUFFLE FOR CLIENT: {client_id}", flush=True)
+                        print(
+                            f"🎯 AUTO-TRIGGERING GRAND SHUFFLE FOR CLIENT: {client_id}/{event_id}",
+                            flush=True,
+                        )
                         await execute_grand_shuffle(
-                            redis_client, client_id, tenant_service=tenant_service
+                            redis_client, client_id, event_id, tenant_service=tenant_service
                         )
                 except Exception as e:
                     logger.error(f"Failed to evaluate schedule for client {client_id}: {e}")
