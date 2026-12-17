@@ -109,7 +109,7 @@ TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128,172.16.0.0/12
 # Render/Cloudflare overwrites this header with the real client IP. Leave empty locally.
 PLATFORM_CLIENT_IP_HEADER=
 
-# Real shopper identity (Step 1.10). SUPABASE_URL is enough: the JWKS endpoint
+# Real visitor identity (Step 1.10). SUPABASE_URL is enough: the JWKS endpoint
 # is derived. Demo mode falls back to test_user/pwd when this is empty.
 SUPABASE_URL=
 SUPABASE_JWT_SECRET=
@@ -197,7 +197,7 @@ secret valid for 24 hours so in-flight intent tokens are not rejected mid-drop.
 4. Upon reaching the front, you are granted a signed entry ticket and safely redirected to the verified return URL.
 
 ### 2. Fast Pass Priority Flow
-1. **Production/real identity:** the storefront signs the shopper in with Supabase and calls `POST /login` with `Authorization: Bearer <supabase access token>` plus `{"client_id":"org_flash_tix"}`. Bouncer verifies the token and returns a tenant-bound fast-pass JWT.
+1. **Production/real identity:** the storefront signs the visitor in with Supabase and calls `POST /login` with `Authorization: Bearer <supabase access token>` plus `{"client_id":"org_flash_tix"}`. Bouncer verifies the token and returns a tenant-bound fast-pass JWT.
 2. **Local demo:** call `POST /login` with `{"student_id":"test_user","password":"pwd","client_id":"org_flash_tix"}` (only works while `BOUNCER_DEMO_MODE=true`).
 3. Pass the returned `access_token` as `?token=<JWT>` in the waiting room URL.
 4. You will be placed in the **Fast Queue** and cleared ahead of the standard queue.
@@ -228,7 +228,7 @@ secret valid for 24 hours so in-flight intent tokens are not rejected mid-drop.
 
 > **Step 1.10 upgrade note:** `POST /login` requires a Supabase access token outside
 > demo mode. `DEV_USERS` (`test_user` / `pwd`) only exist with
-> `BOUNCER_DEMO_MODE=true`. Bouncer stores no shopper PII — only the opaque Supabase
+> `BOUNCER_DEMO_MODE=true`. Bouncer stores no visitor PII — only the opaque Supabase
 > `sub` flows into queue sessions and entry tickets.
 
 ### 4. Operational endpoints
