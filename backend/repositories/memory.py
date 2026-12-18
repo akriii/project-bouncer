@@ -110,6 +110,7 @@ class InMemoryTenantRepository:
             previous_secret = None
         return build_config_projection(
             tiers=record["tiers"],
+            name=record.get("name", ""),
             status=record["status"],
             redirect_url=drop["redirect_url"] if drop else "",
             allowed_origins=drop["allowed_origins"] if drop else "",

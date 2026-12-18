@@ -84,6 +84,7 @@ class TestClientDashboard(unittest.IsolatedAsyncioTestCase):
         cfg_res = test_client.get("/client/config", headers=auth_headers)
         self.assertEqual(cfg_res.status_code, 200)
         self.assertEqual(cfg_res.json()["client_id"], "org_sneakers")
+        self.assertIn("name", cfg_res.json())
         self.assertEqual(cfg_res.json()["process_rate"], 30.0)
         self.assertTrue(cfg_res.json()["auto_start"])
         self.assertEqual(cfg_res.json()["tiers"], ["tier1_queue", "tier3_lottery"])

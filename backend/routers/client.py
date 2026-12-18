@@ -108,6 +108,7 @@ async def get_client_config(request: Request, client_data: dict = Depends(requir
 
     return {
         "client_id": client_id,
+        "name": cfg.get("name", ""),
         "event_id": event_id,
         "event_ids": event_ids_from_config(cfg),
         "redirect_url": cfg.get("redirect_url", "http://localhost:8001/checkout"),

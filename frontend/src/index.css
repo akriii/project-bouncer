@@ -1,1 +1,50 @@
 @import "tailwindcss";
+
+@theme {
+  /* Pitch-black dashboard palette (matches the Waiting Room) */
+  --color-canvas: #000000;
+  --color-canvas-deep: #05070a;
+  --color-surface: #0b0e12;
+  --color-surface-raised: #141a21;
+  --color-line: #232c38;
+  --color-line-strong: #46566a;
+  --color-ink: #f7f9fc;
+  --color-muted: #c9d3df;
+  --color-subtle: #8a98a9;
+  --color-accent: #9dc3e6;
+  --color-accent-strong: #84b0d9;
+  --color-accent-ink: #0b1b2c;
+  --color-live: #a2d4b3;
+  --color-live-ink: #10261a;
+  --color-info: #a5d2d8;
+  --color-danger: #efa79f;
+  --color-danger-ink: #351311;
+  --color-danger-strong: #c66d62;
+  --font-sans: "Inter", ui-sans-serif, system-ui, -apple-system, "Segoe UI", sans-serif;
+}
+
+@layer base {
+  html {
+    color-scheme: dark;
+  }
+
+  body {
+    @apply min-h-screen bg-canvas font-sans text-ink antialiased;
+    background-image:
+      radial-gradient(ellipse at 50% 0%, rgba(157, 195, 230, 0.09), transparent 55%),
+      radial-gradient(ellipse at 85% 100%, rgba(20, 28, 38, 0.45), transparent 44rem);
+    background-attachment: fixed;
+  }
+
+  button,
+  input,
+  select,
+  textarea {
+    font: inherit;
+  }
+
+  ::selection {
+    background: rgba(157, 195, 230, 0.32);
+    color: #f7f9fc;
+  }
+}
