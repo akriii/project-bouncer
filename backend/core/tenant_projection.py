@@ -25,6 +25,7 @@ def isoformat(value: Optional[datetime]) -> str:
 def build_config_projection(
     *,
     tiers,
+    name: str = "",
     status: str = "active",
     redirect_url: str = "",
     allowed_origins: str = "",
@@ -47,6 +48,7 @@ def build_config_projection(
     }
     projection.update(
         {
+            "name": name or "",
             "status": status or "active",
             "redirect_url": redirect_url or "",
             "allowed_origins": allowed_origins or "",

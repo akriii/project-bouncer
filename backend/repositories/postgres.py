@@ -57,6 +57,7 @@ class PostgresTenantRepository:
         drop = select_active_drop(client.drops)
         return build_config_projection(
             tiers=[t.tier for t in client.tiers],
+            name=client.name or "",
             status=client.status,
             redirect_url=drop.redirect_url if drop else "",
             allowed_origins=drop.allowed_origins if drop else "",

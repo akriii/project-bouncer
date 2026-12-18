@@ -119,6 +119,7 @@ class RedisTenantRepository:
 
         mapping = build_config_projection(
             tiers=tiers,
+            name=name or "",
             status="active",
             redirect_url=drop.get("redirect_url", ""),
             allowed_origins=drop.get("allowed_origins", ""),

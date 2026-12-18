@@ -3,14 +3,57 @@ import { useState, useEffect, useRef, useCallback } from "react";
 const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
 const WS_BASE = API_BASE.replace(/^http/, "ws");
 
+const LANE_INFO = {
+  fast_lane: {
+    kicker: "Fast lane",
+    title: "Priority access",
+    tone: "text-[#a2d4b3]",
+    dot: "bg-[#a2d4b3]",
+    detail:
+      "Your pre-auth is verified. You'll move ahead of the standard queue when the drop opens.",
+  },
+  holding_pool: {
+    kicker: "Holding pool",
+    title: "Grand Shuffle pending",
+    tone: "text-[#9dc3e6]",
+    dot: "bg-[#9dc3e6]",
+    detail:
+      "Everyone who arrived early is held here and shuffled fairly the moment the drop goes live.",
+  },
+  auth_queue: {
+    kicker: "Standard queue",
+    title: "First in, first out",
+    tone: "text-[#a5d2d8]",
+    dot: "bg-[#a5d2d8]",
+    detail:
+      "You're in the standard waiting line. We'll move you forward as the queue clears.",
+  },
+};
+
+function BrandMark({ className = "h-5 w-5" }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      className={className}
+      fill="none"
+      stroke="currentColor"
+      strokeWidth="2"
+      aria-hidden="true"
+    >
+      <path d="M5 20V10a7 7 0 0 1 14 0v10" strokeLinecap="round" />
+      <path d="M9 20v-8a3 3 0 0 1 6 0v8" strokeLinecap="round" opacity="0.55" />
+    </svg>
+  );
+}
+
 export default function WaitingRoom() {
-  const [status, setStatus] = useState("joining"); 
+  const [status, setStatus] = useState("joining");
   const [position, setPosition] = useState(0);
   const [lane, setLane] = useState("");
   const [errorMessage, setErrorMessage] = useState("");
-  
+
   const wsRef = useRef(null);
-  const hasJoined = useRef(false); 
+  const hasJoined = useRef(false);
   const validatedReturnUrlRef = useRef("http://localhost:8001/checkout");
   const sessionInfoRef = useRef({ lane: "", sessionId: "" });
   const reconnectAttemptsRef = useRef(0);
@@ -112,8 +155,8 @@ export default function WaitingRoom() {
           headers: headers,
           body: JSON.stringify({
             client_id: clientId,
-            return_to: returnUrl || undefined
-          })
+            return_to: returnUrl || undefined,
+          }),
         });
 
         if (!response.ok) {
@@ -134,8 +177,8 @@ export default function WaitingRoom() {
 
         setLane(data.lane);
         setPosition(data.initial_position);
-        setStatus("waiting"); 
-        
+        setStatus("waiting");
+
         sessionInfoRef.current = { lane: data.lane, sessionId: data.session_id };
         establishWebSocket(data.lane, data.session_id);
       } catch (err) {
@@ -153,89 +196,168 @@ export default function WaitingRoom() {
 
   const getEstimatedTime = () => {
     if (typeof position !== "number" || position === 0) return "Calculating...";
-    
-    const secondsPerUser = lane === "fast_lane" ? 0.02 : 0.05; 
+
+    const secondsPerUser = lane === "fast_lane" ? 0.02 : 0.05;
     const totalSeconds = position * secondsPerUser;
-    
+
     if (totalSeconds < 60) return "Less than a minute";
     return `~${Math.ceil(totalSeconds / 60)} minutes`;
   };
 
+  const info = LANE_INFO[lane] || LANE_INFO.auth_queue;
+
   return (
-    <div className="min-h-screen bg-gray-950 flex flex-col items-center justify-center p-4 text-white font-sans">
-      <div className="max-w-md w-full bg-gray-900 border border-gray-800 rounded-2xl shadow-2xl p-8 text-center">
-        
-        {/* AUTOMATIC LOADING STATE */}
-        {status === "joining" && (
-          <div className="py-12 animate-pulse">
-            <div className="w-12 h-12 border-4 border-emerald-500 border-t-transparent rounded-full animate-spin mx-auto mb-4"></div>
-            <p className="text-gray-300 font-medium">Authenticating & Assigning Lane...</p>
-          </div>
-        )}
+    <div className="relative flex min-h-screen flex-col overflow-hidden bg-black font-sans text-white">
+      {/* Pitch-black stage with a faint slate glow and hairline edges */}
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-0 bg-[radial-gradient(ellipse_at_50%_0%,rgba(157,195,230,0.12),transparent_55%)]"
+      />
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-x-0 top-0 h-px bg-gradient-to-r from-transparent via-white/20 to-transparent"
+      />
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute inset-x-0 bottom-0 h-px bg-gradient-to-r from-transparent via-white/10 to-transparent"
+      />
 
-        {/* THE ACTIVE WAITING ROOM */}
-        {status === "waiting" && (
-          <div className="py-4">
-            
-            {/* DYNAMIC TITLE & ICON */}
-            <h1 className="text-3xl font-bold mb-1">
-              {lane === "fast_lane" ? "🚀 Fast Queue" : lane === "holding_pool" ? "🎟️ Holding Pool" : "⏳ Auth Queue"}
-            </h1>
-            
-            {/* DYNAMIC SUBTITLE COLOR */}
-            <p className={`text-sm mb-8 font-semibold ${lane === "fast_lane" ? "text-emerald-400" : lane === "holding_pool" ? "text-amber-400" : "text-blue-400"}`}>
-              {lane === "fast_lane" ? "Priority Access Validated" : lane === "holding_pool" ? "Grand Shuffle Pending" : "Standard Access"}
-            </p>
+      <header className="relative z-10 flex items-center justify-between px-6 py-6 sm:px-10 lg:px-14">
+        <div className="flex items-center gap-2.5">
+          <BrandMark className="h-5 w-5 text-[#9dc3e6]" />
+          <span className="text-xl font-black tracking-tight text-white">Bouncer</span>
+        </div>
+        <span className="rounded-full border border-white/15 px-3 py-1 text-[10px] font-semibold uppercase tracking-[0.22em] text-white/55">
+          Waiting Room
+        </span>
+      </header>
 
-            <div className="bg-gray-950 rounded-xl p-6 border border-gray-800 mb-6 shadow-inner">
-              <div className="text-gray-500 text-xs uppercase tracking-widest font-semibold mb-2">
-                People Ahead of You
+      <main className="relative z-10 flex flex-1 items-center justify-center px-6 py-8 sm:px-10">
+        <div className="w-full max-w-2xl">
+          {/* AUTOMATIC LOADING STATE */}
+          {status === "joining" && (
+            <div className="flex flex-col items-center text-center">
+              <div className="relative mb-8 h-10 w-10">
+                <span className="absolute inset-0 rounded-full border border-white/15" />
+                <span className="absolute inset-0 animate-spin rounded-full border border-transparent border-t-[#9dc3e6]" />
               </div>
-              <div className="text-6xl font-black text-white mb-6 tabular-nums tracking-tighter">
+              <p className="text-[11px] font-semibold uppercase tracking-[0.28em] text-white/40">
+                Connecting
+              </p>
+              <h1 className="mt-3 text-3xl font-bold tracking-tight text-white sm:text-4xl">
+                Securing your place
+              </h1>
+              <p className="mt-3 max-w-sm text-sm leading-relaxed text-white/50">
+                Authenticating and assigning your lane. This only takes a moment.
+              </p>
+            </div>
+          )}
+
+          {/* THE ACTIVE WAITING ROOM */}
+          {status === "waiting" && (
+            <div className="text-center">
+              <div className="inline-flex items-center gap-2.5 rounded-full border border-white/12 bg-white/[0.03] px-4 py-1.5">
+                <span className={`h-1.5 w-1.5 rounded-full ${info.dot}`} />
+                <span className="text-[11px] font-semibold uppercase tracking-[0.22em] text-white/65">
+                  {info.kicker}
+                </span>
+              </div>
+
+              <p className="mt-12 text-[11px] font-semibold uppercase tracking-[0.3em] text-white/40">
+                People ahead of you
+              </p>
+              <div className="mt-2 text-[clamp(5.5rem,20vw,11rem)] font-black leading-[0.85] tracking-[-0.06em] text-white tabular-nums">
                 {typeof position === "number" ? position.toLocaleString() : position}
               </div>
 
-              <div className="text-gray-500 text-xs uppercase tracking-widest font-semibold mb-1">
-                Estimated Wait Time
+              <div className="mx-auto mt-10 grid max-w-md grid-cols-2 divide-x divide-white/10 border-y border-white/10 py-5 text-left">
+                <div className="pr-5">
+                  <p className="text-[10px] font-semibold uppercase tracking-[0.22em] text-white/35">
+                    Your lane
+                  </p>
+                  <p className="mt-1.5 text-sm font-semibold text-white">{info.title}</p>
+                </div>
+                <div className="pl-5">
+                  <p className="text-[10px] font-semibold uppercase tracking-[0.22em] text-white/35">
+                    Estimated wait
+                  </p>
+                  <p className={`mt-1.5 text-sm font-semibold ${info.tone}`}>
+                    {lane === "holding_pool" ? "Starting soon" : getEstimatedTime()}
+                  </p>
+                </div>
               </div>
-              
-              {/* DYNAMIC ETA COLOR */}
-              <div className={`text-xl font-medium ${lane === "fast_lane" ? "text-emerald-400" : lane === "holding_pool" ? "text-amber-400" : "text-blue-400"}`}>
-                {lane === "holding_pool" ? "Starting Soon" : getEstimatedTime()}
+
+              <p className="mx-auto mt-8 max-w-md text-sm leading-relaxed text-white/50">
+                {info.detail}
+              </p>
+              <p className="mx-auto mt-5 max-w-md text-xs leading-relaxed text-white/35">
+                Keep this tab open and do not refresh. You&apos;ll be redirected automatically
+                when it&apos;s your turn.
+              </p>
+            </div>
+          )}
+
+          {/* CLEARED STATE */}
+          {status === "cleared" && (
+            <div className="flex flex-col items-center text-center">
+              <div className="mb-7 flex h-16 w-16 items-center justify-center rounded-full border border-[#a2d4b3]/35 bg-[#a2d4b3]/10">
+                <svg
+                  className="h-7 w-7 text-[#a2d4b3]"
+                  fill="none"
+                  stroke="currentColor"
+                  viewBox="0 0 24 24"
+                  aria-hidden="true"
+                >
+                  <path
+                    strokeLinecap="round"
+                    strokeLinejoin="round"
+                    strokeWidth="2.5"
+                    d="M5 13l4 4L19 7"
+                  />
+                </svg>
+              </div>
+              <p className="text-[11px] font-semibold uppercase tracking-[0.28em] text-[#a2d4b3]">
+                Access granted
+              </p>
+              <h1 className="mt-3 text-4xl font-black tracking-tight text-white sm:text-5xl">
+                You&apos;re cleared.
+              </h1>
+              <p className="mt-4 max-w-sm text-sm leading-relaxed text-white/50">
+                Taking you through to checkout now. Hold tight for a second.
+              </p>
+              <div className="relative mt-8 h-6 w-6">
+                <span className="absolute inset-0 rounded-full border border-white/15" />
+                <span className="absolute inset-0 animate-spin rounded-full border border-transparent border-t-white/80" />
               </div>
             </div>
+          )}
 
-            <p className="text-xs text-gray-500 px-4">
-              Do not refresh this page. You will be automatically redirected when it is your turn.
-            </p>
-          </div>
-        )}
-
-        {/* CLEARED STATE */}
-        {status === "cleared" && (
-          <div className="py-8">
-            <div className="w-16 h-16 bg-emerald-500/20 rounded-full flex items-center justify-center mx-auto mb-4">
-              <svg className="w-8 h-8 text-emerald-400" fill="none" stroke="currentColor" viewBox="0 0 24 24">
-                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="3" d="M5 13l4 4L19 7"></path>
-              </svg>
+          {/* ERROR STATE */}
+          {status === "error" && (
+            <div className="flex flex-col items-center text-center">
+              <div className="mb-6 flex h-14 w-14 items-center justify-center rounded-full border border-[#efa79f]/35 bg-[#efa79f]/10">
+                <span className="text-2xl font-black leading-none text-[#efa79f]">!</span>
+              </div>
+              <p className="text-[11px] font-semibold uppercase tracking-[0.28em] text-[#efa79f]">
+                Connection error
+              </p>
+              <h1 className="mt-3 text-4xl font-black tracking-tight text-white">
+                We lost your place.
+              </h1>
+              <p className="mt-4 max-w-md text-sm leading-relaxed text-white/55">
+                {errorMessage}
+              </p>
+              <p className="mt-3 max-w-md text-xs leading-relaxed text-white/35">
+                Refresh this page to rejoin the waiting room.
+              </p>
             </div>
-            <h2 className="text-2xl font-bold text-emerald-400 mb-2">You are cleared!</h2>
-            <p className="text-gray-400 text-sm mb-6">Secure access granted. Redirecting you to the portal...</p>
-            
-            {/* Simulated Redirect Spinner */}
-            <div className="w-6 h-6 border-2 border-emerald-500 border-t-transparent rounded-full animate-spin mx-auto mt-4"></div>
-          </div>
-        )}
+          )}
+        </div>
+      </main>
 
-        {/* ERROR STATE */}
-        {status === "error" && (
-          <div className="py-8">
-            <div className="text-red-500 text-5xl mb-4">⚠️</div>
-            <h2 className="text-xl font-bold text-red-400 mb-2">Connection Error</h2>
-            <p className="text-gray-400 text-sm mb-6">{errorMessage}</p>
-          </div>
-        )}
-      </div>
+      <footer className="relative z-10 flex flex-wrap items-center justify-between gap-2 px-6 pb-6 text-[10px] font-semibold uppercase tracking-[0.24em] text-white/30 sm:px-10 lg:px-14">
+        <span>Protected by Bouncer</span>
+      </footer>
     </div>
   );
 }

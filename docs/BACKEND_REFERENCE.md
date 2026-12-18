@@ -307,7 +307,7 @@ Log in with the client's `client_id` and `secret_key` first, then send `Authoriz
 | Method & Path | What it does | How to use it |
 |---|---|---|
 | `POST /client/login` | Logs in a store owner with `client_id` and `secret_key`. Returns a tenant-bound client JWT. | `curl -X POST $API/client/login -H "Content-Type: application/json" -d '{"client_id":"org_shop","secret_key":"<secret>"}'` |
-| `GET /client/config` | Returns the client's drop config: redirect URL, allowed origins, start time, auto-start, process rate, pre-auth window, tiers, live status, and drop stage. | `curl $API/client/config -H "Authorization: Bearer $CLIENT_TOKEN"` |
+| `GET /client/config` | Returns the client's drop config: display `name`, redirect URL, allowed origins, start time, auto-start, process rate, pre-auth window, tiers, live status, and drop stage. | `curl $API/client/config -H "Authorization: Bearer $CLIENT_TOKEN"` |
 | `PUT /client/config` | Updates drop settings. Fields: `event_id` (optional), `redirect_url`, `allowed_origins`, `start_time`, `auto_start`, `process_rate`, `pre_auth_window_hours`. | `curl -X PUT $API/client/config -H "Authorization: Bearer $CLIENT_TOKEN" -H "Content-Type: application/json" -d '{"process_rate":50,"auto_start":true}'` |
 | `GET /client/credentials` | Shows the current signing secret, its prefix, and rotation dates so the owner can copy it for SDK setup. | `curl $API/client/credentials -H "Authorization: Bearer $CLIENT_TOKEN"` |
 | `POST /client/go-live` | Starts the client's own drop (Grand Shuffle for Tier 3) for the active or given event. | `curl -X POST "$API/client/go-live?event_id=default" -H "Authorization: Bearer $CLIENT_TOKEN"` |

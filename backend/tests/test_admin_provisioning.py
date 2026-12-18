@@ -83,6 +83,11 @@ class TestAdminProvisioning(unittest.IsolatedAsyncioTestCase):
         bad = tc.post("/client/login", json={"client_id": "org_flash_tix", "secret_key": "wrong-secret"})
         self.assertEqual(bad.status_code, 401)
 
+        # The client dashboard config exposes the display name.
+        own_cfg = tc.get("/client/config", headers=self._client_headers("org_flash_tix"))
+        self.assertEqual(own_cfg.status_code, 200)
+        self.assertEqual(own_cfg.json()["name"], "Flash Tix")
+
         audit = await repo.list_audit("org_flash_tix")
         self.assertEqual(audit[0]["action"], "client.created")
 
