@@ -45,6 +45,24 @@ async def health(request: Request):
     healthy container) and should page separately.
     """
     checks: dict[str, dict] = {}
+
+    if getattr(request.app.state, "startup_complete", True) is False:
+        # Dependencies are still being contacted after the port bound. Report
+        # unavailable so Render keeps waiting for readiness instead of routing.
+        return JSONResponse(
+            status_code=503,
+            content={
+                "status": "starting",
+                "version": VERSION,
+                "checks": {
+                    "startup": {"status": "pending"},
+                    "redis": {"status": "pending", "latency_ms": None},
+                    "database": {"status": "pending", "latency_ms": None},
+                    "worker": {"status": "degraded", "active_replicas": 0},
+                },
+            },
+        )
+
     unhealthy = False
 
     redis_started = time.perf_counter()

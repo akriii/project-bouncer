@@ -1,6 +1,7 @@
 import asyncio
 import logging
 from contextlib import asynccontextmanager
+from urllib.parse import urlsplit
 import redis.asyncio as aioredis
 from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
@@ -8,7 +9,14 @@ from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
-from core.config import CORS_ORIGINS, DATABASE_URL, REDIS_URL, validate_runtime_secrets
+from core.config import (
+    CORS_ORIGINS,
+    DATABASE_URL,
+    REDIS_CONNECT_TIMEOUT,
+    REDIS_SOCKET_TIMEOUT,
+    REDIS_URL,
+    validate_runtime_secrets,
+)
 from core.crypto import validate_encryption_key
 from core.logging_config import configure_logging
 from core.tiers import demo_mode_enabled
@@ -28,19 +36,52 @@ configure_logging()
 logger = logging.getLogger("uvicorn.error")
 
 
-async def _connect_redis(app: FastAPI):
-    app.state.redis = aioredis.from_url(REDIS_URL, decode_responses=True)
+def _describe_target(url: str, default_port: int) -> str:
+    """Host:port only -- never log credentials embedded in connection strings."""
+    try:
+        parts = urlsplit(url)
+        if not parts.hostname:
+            return "configured"
+        return f"{parts.hostname}:{parts.port or default_port}"
+    except Exception:
+        return "configured"
 
-    for attempt in range(15):
+
+def _error_summary(exc: Exception) -> str:
+    line = str(exc).splitlines()[0] if str(exc) else exc.__class__.__name__
+    return line[:240]
+
+
+async def _wait_for_redis(redis) -> None:
+    attempt = 0
+    while True:
+        attempt += 1
         try:
-            await app.state.redis.ping()
+            await redis.ping()
             print("Connected to Redis successfully.")
             return
-        except Exception as e:
-            print(f"Waiting for Redis... ({attempt + 1}/15): {e}")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if attempt == 1 or attempt % 5 == 0:
+                print(f"Waiting for Redis... (attempt {attempt}): {_error_summary(exc)}")
             await asyncio.sleep(1)
 
-    raise RuntimeError("Could not connect to Redis after multiple attempts.")
+
+async def _wait_for_database() -> None:
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            await ping_database()
+            print("Connected to Postgres successfully.")
+            return
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            if attempt == 1 or attempt % 5 == 0:
+                print(f"Waiting for Postgres... (attempt {attempt}): {_error_summary(exc)}")
+            await asyncio.sleep(1)
 
 
 def _build_tenant_repository(app: FastAPI):
@@ -60,17 +101,46 @@ def _build_tenant_repository(app: FastAPI):
     return RedisTenantRepository(app.state.redis)
 
 
-async def _connect_database() -> None:
-    for attempt in range(15):
-        try:
-            await ping_database()
-            print("Connected to Postgres successfully.")
-            return
-        except Exception as e:
-            print(f"Waiting for Postgres... ({attempt + 1}/15): {e}")
-            await asyncio.sleep(1)
+async def _background_startup(app: FastAPI, tenant_service: TenantService) -> None:
+    """Connect dependencies and start workers *after* uvicorn binds the port.
 
-    raise RuntimeError("Could not connect to Postgres after multiple attempts.")
+    Uvicorn runs lifespan startup before it opens the listening socket, and
+    Render's port scanner requires a listener within its timeout. Blocking this
+    coroutine on Redis/Postgres retries (or anything slow) can therefore fail the
+    deploy with "no open ports detected". The server is reachable immediately;
+    /health answers 503 "starting" until this task marks startup complete.
+    """
+    try:
+        await _wait_for_redis(app.state.redis)
+        if DATABASE_URL:
+            await _wait_for_database()
+
+        try:
+            await tenant_service.sync_active_clients()
+        except Exception as exc:
+            logger.error("Failed to rebuild the active-client projection: %s", exc)
+
+        if demo_mode_enabled():
+            try:
+                await ensure_demo_client(tenant_service)
+            except Exception as exc:
+                logger.error("Failed to seed the demo tenant: %s", exc)
+
+        # Wire shared Redis connection to WebSocket manager
+        manager.set_redis(app.state.redis)
+
+        app.state.background_tasks = [
+            asyncio.create_task(run_multi_tenant_dispatcher(tenant_service)),
+            asyncio.create_task(run_auto_start_scheduler(app.state.redis, tenant_service)),
+            asyncio.create_task(manager.listen_to_redis()),
+            asyncio.create_task(run_session_reconciler(app.state.redis, tenant_service)),
+        ]
+        app.state.startup_complete = True
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        app.state.startup_error = _error_summary(exc)
+        logger.error("Background startup failed: %s", exc)
 
 
 @asynccontextmanager
@@ -79,50 +149,39 @@ async def lifespan(app: FastAPI):
     validate_runtime_secrets()
     validate_encryption_key()
 
-    await _connect_redis(app)
+    app.state.startup_complete = False
+    app.state.startup_error = None
+    app.state.background_tasks = []
 
+    # Client/engine construction is lazy (no network I/O until used), so the
+    # port can bind before Redis and Postgres are contacted.
+    app.state.redis = aioredis.from_url(
+        REDIS_URL,
+        decode_responses=True,
+        socket_connect_timeout=REDIS_CONNECT_TIMEOUT,
+        socket_timeout=REDIS_SOCKET_TIMEOUT,
+        health_check_interval=30,
+    )
     if DATABASE_URL:
         init_engine(DATABASE_URL)
-        await _connect_database()
 
     repository = _build_tenant_repository(app)
     tenant_service = TenantService(app.state.redis, repository)
     app.state.tenant_service = tenant_service
 
-    try:
-        await tenant_service.sync_active_clients()
-    except Exception as exc:
-        logger.error("Failed to rebuild the active-client projection: %s", exc)
-
-    if demo_mode_enabled():
-        try:
-            await ensure_demo_client(tenant_service)
-        except Exception as exc:
-            logger.error("Failed to seed the demo tenant: %s", exc)
-
-    # Wire shared Redis connection to WebSocket manager
-    manager.set_redis(app.state.redis)
-
-    dispatcher_task = asyncio.create_task(run_multi_tenant_dispatcher(tenant_service))
-    scheduler_task = asyncio.create_task(run_auto_start_scheduler(app.state.redis, tenant_service))
-    listener_task = asyncio.create_task(manager.listen_to_redis())
-    reconciler_task = asyncio.create_task(
-        run_session_reconciler(app.state.redis, tenant_service)
+    logger.info(
+        "Startup targets: redis=%s database=%s",
+        _describe_target(REDIS_URL, 6379),
+        _describe_target(DATABASE_URL, 5432) if DATABASE_URL else "none",
     )
+
+    startup_task = asyncio.create_task(_background_startup(app, tenant_service))
 
     yield
 
-    listener_task.cancel()
-    dispatcher_task.cancel()
-    scheduler_task.cancel()
-    reconciler_task.cancel()
-    await asyncio.gather(
-        dispatcher_task,
-        scheduler_task,
-        listener_task,
-        reconciler_task,
-        return_exceptions=True,
-    )
+    startup_task.cancel()
+    tasks = [startup_task, *app.state.background_tasks]
+    await asyncio.gather(*tasks, return_exceptions=True)
     await app.state.redis.aclose()
     if DATABASE_URL:
         await dispose_database()

@@ -24,6 +24,10 @@ SECRET_KEY = os.environ.get("SECRET_KEY", DEFAULT_SECRET_KEY)
 ADMIN_USERNAME = os.environ.get("ADMIN_USERNAME", "admin").strip()
 ADMIN_PASSWORD = os.environ.get("ADMIN_PASSWORD", DEFAULT_ADMIN_PASSWORD).strip()
 REDIS_URL = os.environ.get("REDIS_URL", "redis://localhost:6379")
+# Bound every connection attempt and command so a slow/unreachable Redis cannot
+# hang startup, health checks, or requests on platforms like Render.
+REDIS_CONNECT_TIMEOUT = parse_int(os.environ.get("REDIS_CONNECT_TIMEOUT"), 3)
+REDIS_SOCKET_TIMEOUT = parse_int(os.environ.get("REDIS_SOCKET_TIMEOUT"), 5)
 DATABASE_URL = normalize_database_url(os.environ.get("DATABASE_URL", ""))
 BOUNCER_ENCRYPTION_KEY = os.environ.get("BOUNCER_ENCRYPTION_KEY", "").strip()
 

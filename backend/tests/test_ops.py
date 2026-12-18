@@ -78,6 +78,25 @@ class TestHealth(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response.json()["status"], "unhealthy")
         self.assertEqual(response.json()["checks"]["redis"]["status"], "down")
 
+    async def test_health_reports_starting_until_dependencies_ready(self):
+        from fastapi.testclient import TestClient
+        from routers import ops
+
+        class StartingBrokenRedis(FakeRedis):
+            async def ping(self):
+                raise AssertionError("health must not block on Redis while starting")
+
+        app = self._app(StartingBrokenRedis())
+        app.state.startup_complete = False
+
+        with patch.object(ops, "DATABASE_URL", ""):
+            response = TestClient(app).get("/health")
+
+        self.assertEqual(response.status_code, 503)
+        body = response.json()
+        self.assertEqual(body["status"], "starting")
+        self.assertEqual(body["checks"]["startup"]["status"], "pending")
+
 
 class TestMetricsEndpoint(unittest.IsolatedAsyncioTestCase):
     def _client(self, redis=None):
