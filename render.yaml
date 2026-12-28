@@ -64,9 +64,10 @@ services:
       # Cloudflare's edge IP and bucket every visitor together.
       - key: PLATFORM_CLIENT_IP_HEADER
         value: CF-Connecting-IP
-      # Supabase Auth (Step 1.10). SUPABASE_URL alone enables JWKS verification
-      # (the current Supabase signing-key mode). For legacy HS256 projects,
-      # add SUPABASE_JWT_SECRET manually in the Render dashboard instead.
+      # Optional backward-compatible Supabase Auth (Step 1.10). Client backends
+      # can instead sign pre_auth_assertion JWTs with their tenant secret_key.
+      # SUPABASE_URL alone enables JWKS verification; legacy HS256 projects can
+      # add SUPABASE_JWT_SECRET manually in the Render dashboard.
       - key: SUPABASE_URL
         sync: false
       - key: BOUNCER_REQUIRE_SHOPPER_AUTH

@@ -16,6 +16,7 @@ logger = logging.getLogger("uvicorn.error")
 _shuffle_rng = random.SystemRandom()
 GO_LIVE_LOCK_TTL_SECONDS = 30
 EVENT_ACTIVE_TTL_SECONDS = 24 * 3600
+QUEUED_SESSION_TTL_SECONDS = 3600
 
 
 def _decode(value) -> str:
@@ -139,17 +140,30 @@ async def _execute_shuffle(
         if has_tier(tiers, "tier1_queue"):
             queued.append(session_id)
             pipeline.rpush(keys.queue(client_id, event, "auth_queue"), session_id)
+            # The waiting-room WebSocket validates the lane stored in the
+            # session hash, so it must move from holding_pool to auth_queue in
+            # the same transaction that enqueues the session.
+            pipeline.hset(
+                keys.session(session_id), mapping={"lane": "auth_queue"}
+            )
+            pipeline.expire(keys.session(session_id), QUEUED_SESSION_TTL_SECONDS)
         else:
             direct.append(session_id)
 
     pipeline.delete(pool_key)
     await pipeline.execute()
 
-    # 4. Broadcast to WebSockets that the event is live
-    await redis_client.publish(
-        "bouncer_channel",
-        json.dumps({"type": "event_live", "client_id": client_id, "event_id": event}),
-    )
+    # 4. Broadcast to WebSockets that the event is live. Only queued clients
+    # get a lane transition; direct-release clients stay on their socket until
+    # their entry ticket arrives.
+    live_message = {
+        "type": "event_live",
+        "client_id": client_id,
+        "event_id": event,
+    }
+    if queued:
+        live_message["lane"] = "auth_queue"
+    await redis_client.publish("bouncer_channel", json.dumps(live_message))
 
     # 5. Release direct ticket holders
     released = 0

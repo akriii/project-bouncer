@@ -109,8 +109,10 @@ TRUSTED_PROXY_CIDRS=127.0.0.1/32,::1/128,172.16.0.0/12
 # Render/Cloudflare overwrites this header with the real client IP. Leave empty locally.
 PLATFORM_CLIENT_IP_HEADER=
 
-# Real visitor identity (Step 1.10). SUPABASE_URL is enough: the JWKS endpoint
-# is derived. Demo mode falls back to test_user/pwd when this is empty.
+# Real visitor identity. Preferred (Option A): the client backend signs a
+# short-lived pre_auth_assertion with its tenant secret (see sdk/). Optional
+# backward-compatible Supabase Auth path: SUPABASE_URL enables JWKS (legacy
+# projects can use SUPABASE_JWT_SECRET). Demo mode falls back to test_user/pwd.
 SUPABASE_URL=
 SUPABASE_JWT_SECRET=
 ```
@@ -197,10 +199,16 @@ secret valid for 24 hours so in-flight intent tokens are not rejected mid-drop.
 4. Upon reaching the front, you are granted a signed entry ticket and safely redirected to the verified return URL.
 
 ### 2. Fast Pass Priority Flow
-1. **Production/real identity:** the storefront signs the visitor in with Supabase and calls `POST /login` with `Authorization: Bearer <supabase access token>` plus `{"client_id":"org_flash_tix"}`. Bouncer verifies the token and returns a tenant-bound fast-pass JWT.
-2. **Local demo:** call `POST /login` with `{"student_id":"test_user","password":"pwd","client_id":"org_flash_tix"}` (only works while `BOUNCER_DEMO_MODE=true`).
-3. Pass the returned `access_token` as `?token=<JWT>` in the waiting room URL.
-4. You will be placed in the **Fast Queue** and cleared ahead of the standard queue.
+1. **Recommended (client-signed assertion):** your storefront backend signs a short-lived `pre_auth_assertion` with your tenant secret using the Python or Node SDK (`sdk/`). Redirect to the waiting room with `?client_id=...&pre_auth_assertion=<JWT>` (and `intent_token=<JWT>` for Tier 3) or use the browser SDK's `startWaitingRoom(...)`. The waiting room strips tokens from the URL and exchanges the assertion at `POST /login` for a tenant-bound fast-pass JWT.
+2. **Server-side exchange (optional):** call `POST /login` with `Authorization: Bearer <assertion>` plus `{"client_id":"org_flash_tix"}` and pass the returned `access_token` as `?pre_auth_token=<JWT>` (legacy `?token=` still works).
+3. **Optional Supabase path:** if Supabase Auth is configured, a Supabase access token is also accepted at `POST /login`.
+4. **Local demo:** call `POST /login` with `{"student_id":"test_user","password":"pwd","client_id":"org_flash_tix"}` (only works while `BOUNCER_DEMO_MODE=true`).
+5. You will be placed in the **Fast Queue** and cleared ahead of the standard queue.
+
+> **Allowed origins rule:** `allowed_origins` must contain origins only, e.g.
+> `https://store.example` (no path). `redirect_url` may include a path, e.g.
+> `https://store.example/checkout`. The API rejects origins containing paths,
+> queries, fragments, credentials, or wildcards with `422`.
 
 ### 3. Tier 3 Holding Pool & Grand Shuffle
 1. Provision a client with Tier 1 + Tier 3 (see "Provision a Client" above) so it gets a tenant `secret_key`.
@@ -226,10 +234,12 @@ secret valid for 24 hours so in-flight intent tokens are not rejected mid-drop.
 > registry tables, and `/health` now reports Redis/Postgres latency plus dispatcher
 > liveness. See **[docs/OPERATIONS.md](docs/OPERATIONS.md)** for the production runbook.
 
-> **Step 1.10 upgrade note:** `POST /login` requires a Supabase access token outside
-> demo mode. `DEV_USERS` (`test_user` / `pwd`) only exist with
-> `BOUNCER_DEMO_MODE=true`. Bouncer stores no visitor PII — only the opaque Supabase
-> `sub` flows into queue sessions and entry tickets.
+> **Step 1.10 / Option A upgrade note:** outside demo mode, `POST /login` accepts
+> a client-signed `pre_auth_assertion` (recommended) or a Supabase access token when
+> Supabase is configured. `DEV_USERS` (`test_user` / `pwd`) only exist with
+> `BOUNCER_DEMO_MODE=true`. Bouncer stores no visitor PII — only the opaque `sub`
+> flows into queue sessions and entry tickets. See `sdk/README.md` for the signed
+> handoff flow and helper SDKs.
 
 ### 4. Operational endpoints
 
@@ -274,6 +284,18 @@ python backend/tests/load_test.py
 python backend/tests/stress_test.py
 ```
 
+### SDK Tests
+```bash
+# Python server SDK
+python -m unittest discover -s sdk/python/tests -t sdk/python
+
+# Node server SDK
+cd sdk/node && npm test
+
+# Browser SDK
+cd ../browser && npm test
+```
+
 ### Frontend Code Quality
 ```bash
 cd frontend
@@ -290,7 +312,9 @@ npm run build   # Production Vite bundle build
 - [x] **Phase 3:** Tier 3 Intent Tokens, Pre-drop Holding Pool & Grand Shuffle API.
 - [x] **Security Hardening:** Open Redirect whitelisting, tenant key isolation, and token replay defense.
 - [ ] **Phase 4:** Continue on the existing React + Vite app in `frontend/` (do not initialize a new frontend repository). Next UI work: client dashboard and marketing landing page, the `useBouncer` React SDK, and the God Mode split-screen demo (Phases 5–7).
-- [ ] **Phase 5:** Multi-tenant Client Dashboard (API key generation, event toggles, real-time analytics).
-- [ ] **Phase 6:** `useBouncer` React client SDK for zero-friction drop integration.
+- [x] **Phase 5:** Multi-tenant Client & Admin dashboards (drop config, controls, live metrics, provisioning).
+- [x] **Phase 6 (core):** Server SDKs (`sdk/python`, `sdk/node`) and browser SDK (`sdk/browser`) for signed handoff, intent tokens, and ticket verification/redemption. A React `useBouncer` hook wrapper remains optional.
 - [ ] **Phase 7:** "God Mode" split-screen interactive demo for prospective clients.
+- [ ] **Landing page:** marketing site explaining tiers and the Digital Dam (Step 3).
+- [ ] **Billing:** payment gateway and subscription billing (Step 5).
 

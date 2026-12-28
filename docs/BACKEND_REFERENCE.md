@@ -15,7 +15,7 @@ This guide explains the backend files, the API endpoints, and the technology cho
 | **SQLAlchemy 2 (async) + asyncpg + Alembic** | Database access and migrations | SQLAlchemy keeps database code clean and async. asyncpg is fast for Postgres. Alembic versions the database schema so deploys can update it safely. |
 | **Pydantic** | Request validation and response shapes | Rejects bad input early with clear `422` errors and keeps endpoint code simple. |
 | **PyJWT + cryptography** | Tokens and encrypted secrets | Used for store-owner/admin login tokens, visitor fast-pass tokens, entry tickets, and Tier 3 intent tokens. `cryptography` provides Fernet encryption for tenant secrets at rest and key derivation. |
-| **Supabase Auth** | Visitor identity | Visitors are already signed in by the store's frontend. Bouncer verifies Supabase access tokens (via JWKS or legacy secret) and never stores visitor PII. |
+| **Tenant-signed pre-auth assertions + Supabase Auth (optional)** | Visitor identity | The client backend signs a short-lived `pre_auth_assertion` with its Bouncer tenant secret, so any storefront identity system works (Option A). Supabase access tokens remain supported as an optional global provider. Bouncer stores no visitor PII. |
 | **Docker** | Consistent runtime image | Same image runs locally and on Render. The image runs as a non-root user and binds to Render's `$PORT`. |
 | **Render (Blueprint)** | Backend hosting + private Key Value | Simple Git-based deploys, automatic HTTPS/WebSocket support, health checks, pre-deploy migrations, and managed Redis-compatible storage. Lower cost and less maintenance than running EC2/ECS ourselves. |
 | **Vercel** | Frontend hosting (later) | Easy static deployment for the React/Vite app; the frontend only needs `VITE_API_URL`. |
@@ -42,7 +42,8 @@ This guide explains the backend files, the API endpoints, and the technology cho
 | File | What it does |
 |---|---|
 | `config.py` | Reads environment variables (secrets, Redis/DB URLs, Supabase settings, proxy settings). Also validates production secrets and normalizes `DATABASE_URL` to use `asyncpg`. |
-| `schemas.py` | Pydantic request models for login, join, client configuration, and admin operations. Also validates client/event IDs and URLs. |
+| `schemas.py` | Pydantic request models for login, join, client configuration, and admin operations. Also validates client/event IDs, URLs, and normalized origins. |
+| `origins.py` | Validates and canonicalizes `allowed_origins` as explicit origins only (`scheme://host[:port]`, no paths, queries, wildcards, or credentials). |
 | `utils.py` | Small helpers: safe bool/float/int parsing and `normalize_database_url`. |
 | `client_config.py` | Typed helpers to read a client's config: tenant secrets, suspension check, process rate, pre-auth window, auto-start flag, and live status. |
 | `crypto.py` | Generates tenant secrets, encrypts/decrypts them with Fernet, creates key prefixes for display, and compares secrets safely. |
@@ -53,7 +54,8 @@ This guide explains the backend files, the API endpoints, and the technology cho
 | `events.py` | Checks that a requested `event_id` belongs to the client and resolves the default event. |
 | `tenant_projection.py` | Builds the Redis `config:{client_id}` projection from durable database data. |
 | `jwt_keys.py` | Creates separate per-tenant/per-purpose signing keys using HKDF and encodes/decodes admin, client, and fast-pass JWTs. |
-| `supabase_auth.py` | Verifies Supabase visitor access tokens using JWKS (preferred) or a legacy HS256 secret. |
+| `pre_auth.py` | Verifies client-signed `pre_auth_assertion` JWTs (HS256, tenant secret + rotation grace, audience/type/expiry checks). |
+| `supabase_auth.py` | Optionally verifies Supabase visitor access tokens using JWKS (preferred) or a legacy HS256 secret. |
 | `logging_config.py` | Sets up text logs locally and one-line JSON logs in production. |
 | `observability.py` | Stores the request ID for each request and tracks simple Prometheus counters for HTTP traffic and tickets. |
 | `time_utils.py` | Parses ISO-8601 or Unix timestamps into timezone-aware UTC datetimes. |
@@ -107,7 +109,7 @@ This guide explains the backend files, the API endpoints, and the technology cho
 | `admission.py` | Replica-safe batch admission using a Redis Lua sliding window, so `process_rate` is shared across all backend replicas. |
 | `worker.py` | Background dispatcher that checks every client/event queue in small ticks and releases visitors at the configured rate. It signs entry tickets and broadcasts progress. |
 | `scheduler.py` | Computes drop stage (`Idle`, `Scheduled`, `Pre-Auth Open`, etc.) and automatically triggers Go-Live for scheduled drops when the start time arrives. |
-| `shuffle.py` | Implements the Grand Shuffle for Tier 3: locks Go-Live, randomly shuffles the holding pool, and moves users into the live queue. |
+| `shuffle.py` | Implements the Grand Shuffle for Tier 3: locks Go-Live, randomly shuffles the holding pool, moves users into `auth_queue` and updates their session lane so the waiting room can reconnect, then broadcasts the lane transition. |
 | `tickets.py` | Signs and publishes entry tickets with the tenant's secret, and redeems tickets exactly once using a Redis nonce (`jti`). |
 | `sessions.py` | Tracks active WebSocket sessions with heartbeat timestamps and cleans up dead sessions in the background. |
 | `connection_manager.py` | Manages live WebSocket connections and listens to Redis pub/sub so queue updates reach the right waiting rooms. |
@@ -134,8 +136,19 @@ This guide explains the backend files, the API endpoints, and the technology cho
 | `test_supabase_auth.py` | Supabase token verification and `/login` behavior. |
 | `test_db_session.py` | Pooler detection, connection pool settings, and database URL normalization. |
 | `test_scaling.py` | Shared admission rate, session expiry, JWT key separation, revocation, and proxy trust. |
+| `test_handoff_and_pre_auth.py` | Origin normalization/rejection, Grand Shuffle session lane transition, and client-signed pre-auth assertion exchange (including rotation grace). |
 | `test_integration_postgres.py` | Optional integration test against a real Postgres database; skipped unless `DATABASE_URL_TEST` is set. |
+| `test_startup.py` | Lifespan port-binding behavior and `/health` starting state when dependencies hang. |
 | `load_test.py`, `stress_test.py` | Manual helper scripts for load/stress testing. |
+
+### `sdk/` — storefront SDKs
+
+| Path | What it provides |
+|---|---|
+| `sdk/python/` | Python server SDK: `sign_pre_auth_assertion`, `sign_intent_token`, `verify_entry_ticket`, `redeem_entry_ticket`, `exchange_pre_auth_assertion`, and `build_waiting_room_url`. |
+| `sdk/node/` | Node.js server SDK with the same contract, using only `node:crypto` and built-in `fetch`. |
+| `sdk/browser/` | Browser ES module: `startWaitingRoom`, `buildWaitingRoomUrl`, and optional `exchangePreAuthAssertion`. Never holds the tenant secret. |
+| `sdk/README.md` | The signed handoff flow, usage examples, and SDK test commands. |
 
 ---
 
@@ -207,8 +220,8 @@ flowchart LR
 There are three trust directions in Bouncer:
 
 - **Bouncer → client backend:** entry tickets. Bouncer signs, the client verifies.
-- **Client backend → Bouncer:** Tier 3 pre-cart intent tokens. The client signs, Bouncer verifies.
-- **Supabase → Bouncer:** visitor identity. Supabase signs, Bouncer verifies.
+- **Client backend → Bouncer:** pre-auth assertions and Tier 3 pre-cart intent tokens. The client signs with its tenant secret, Bouncer verifies.
+- **Supabase → Bouncer (optional):** visitor identity. Supabase signs, Bouncer verifies when Supabase auth is configured.
 
 ### 4.1 Application secrets
 
@@ -217,7 +230,7 @@ There are three trust directions in Bouncer:
 | `SECRET_KEY` | Platform operator | `jwt_keys.py` | Environment variable; rotate by replacing it and restarting | Master key for Bouncer-issued JWTs. HKDF derives separate admin, client, and fast-pass keys from it. |
 | `INTENT_SECRET_KEY` | Platform operator | Demo `default_client` only | Environment variable; demo/legacy fallback | Old shared intent key. Real tenants must use their own tenant `secret_key`. |
 | `BOUNCER_ENCRYPTION_KEY` | Platform operator | `core/crypto.py` | Environment variable; back it up offline | Fernet key that encrypts tenant signing secrets at rest in Postgres. |
-| Tenant `secret_key` | Bouncer admin at provisioning or rotation | Bouncer and the client backend | Encrypted in Postgres; old secret valid for 24 hours after rotation | Per-client HMAC key for entry tickets, Tier 3 intent verification, and client dashboard login. |
+| Tenant `secret_key` | Bouncer admin at provisioning or rotation | Bouncer and the client backend | Encrypted in Postgres; old secret valid for 24 hours after rotation | Per-client HMAC key for pre-auth assertions, entry tickets, Tier 3 intent verification, and client dashboard login. |
 | `ADMIN_PASSWORD` | Platform operator | `POST /admin/login` | Environment variable; change outside demo mode | Password for the platform admin account. |
 | `METRICS_TOKEN` | Platform operator | `GET /metrics` | Optional bearer token | Protects the Prometheus metrics endpoint when it is internet-facing. |
 | `REDIS_PASSWORD` | Platform operator / Compose | Redis container and `REDIS_URL` | Environment variable / Compose config | Password for Redis when it requires authentication. |
@@ -230,9 +243,10 @@ There are three trust directions in Bouncer:
 | Admin JWT | `POST /admin/login` | Admin endpoints | HKDF-derived admin key from `SECRET_KEY` | 2 hours | Platform operator session. |
 | Client dashboard JWT | `POST /client/login` | Client dashboard endpoints | HKDF-derived per-tenant key + `token_version` | 24 hours | Store-owner session. Bumping `token_version` revokes it. |
 | Visitor fast-pass JWT | `POST /login` | `POST /join` | HKDF-derived per-tenant fast-pass key | 48 hours | Proves a visitor already authenticated; bound to one `client_id`. |
-| Pre-cart intent JWT | The client's backend | Bouncer `/join` (Tier 3 only) | Tenant `secret_key` | Set by the client; Bouncer enforces `exp` | Proves the request came from the client's trusted flow. Requires a single-use `jti`. |
+| Pre-auth assertion JWT | The client's backend (SDK helper) | Bouncer `POST /login` | Tenant `secret_key` | Short-lived (SDK default 300s); `aud="bouncer:pre-auth"`, `type="pre_auth_assertion"` | Proves the visitor authenticated at the storefront using any identity system. Exchanged for a fast-pass token. |
+| Pre-cart intent JWT | The client's backend (SDK helper) | Bouncer `/join` (Tier 3 only) | Tenant `secret_key` | Set by the client; Bouncer enforces `exp` | Proves the request came from the client's trusted flow. Requires a single-use `jti`. |
 | Entry ticket JWT | Bouncer worker or direct-admit path | Client checkout or `POST /tickets/redeem` | Tenant `secret_key` | 5 minutes | Proof that the visitor cleared the queue and may proceed. Contains a single-use `jti`. |
-| Supabase access token | Supabase Auth | Bouncer `POST /login` | Supabase JWKS (preferred) or legacy HS256 secret | Supabase session | Visitor identity. Bouncer reads the `sub` and optional email, and stores no visitor PII. |
+| Supabase access token (optional) | Supabase Auth | Bouncer `POST /login` | Supabase JWKS (preferred) or legacy HS256 secret | Supabase session | Alternative visitor identity provider. Bouncer reads the `sub` and optional email, and stores no visitor PII. |
 | Ticket redemption nonce (`jti`) | Bouncer redemption | Redis `SET NX` | Redis key, not a JWT | Until the ticket expires | Replay defence: the same ticket can only be redeemed once. |
 
 ### 4.3 Rules to remember
@@ -242,7 +256,10 @@ There are three trust directions in Bouncer:
 - A tenant secret is per client. One client cannot use its secret to act as another client.
 - `token_version` revokes all dashboard tokens for exactly one tenant without changing the global `SECRET_KEY`.
 - Intent tokens and entry tickets both use `jti` to prevent replay. Reusing one returns `403` or `409`.
-- The env var `BOUNCER_REQUIRE_SHOPPER_AUTH` keeps its historical name. In this documentation it means **visitor authentication**.
+- Pre-auth assertions are verified with the tenant's current secret and the 24-hour rotation grace secret. `client_id`, audience, type, subject, and expiry are all enforced.
+- The waiting-room handoff accepts `pre_auth_assertion` (exchanged at `/login` inside the waiting room), `pre_auth_token`/legacy `token` (an already-exchanged fast pass), and `intent_token` (sent as `X-Intent-Token`). The waiting room strips these parameters from the URL with `history.replaceState`.
+- `allowed_origins` entries must be origins only (`scheme://host[:port]`). `redirect_url` may include a path. Origins with paths, queries, fragments, credentials, or wildcards are rejected with `422`.
+- The env var `BOUNCER_REQUIRE_SHOPPER_AUTH` keeps its historical name for compatibility. Client-signed pre-auth assertions work without any global identity provider; Supabase configuration is optional.
 
 ---
 
@@ -260,6 +277,8 @@ There are three trust directions in Bouncer:
 | **Session** | A temporary Redis record for one visitor's queue attempt. |
 | **Entry ticket** | A short-lived signed JWT proving the visitor may proceed to checkout. |
 | **Intent token** | A client-signed JWT proving a Tier 3 request is legitimate. |
+| **Pre-auth assertion** | A short-lived tenant-signed JWT proving the visitor authenticated at the client's storefront. Exchanged at `/login` for a fast pass. |
+| **Handoff** | The signed waiting-room URL parameters (assertion/fast pass, Tier 3 intent, event, return URL) that connect a storefront to Bouncer. |
 | **Tier** | A subscription feature set: Tier 1 queue, Tier 2 WAF, Tier 3 intent/lottery. Tiers are additive. |
 
 ---
@@ -276,10 +295,25 @@ Common status codes: `200/201` success, `400` bad request, `401` not logged in, 
 |---|---|---|
 | `GET /health` | Checks Redis, Postgres, and worker heartbeat. Returns `503` if Redis/Postgres is down. | `curl $API/health` (used by Render health checks) |
 | `GET /metrics` | Returns Prometheus metrics text. | `curl $API/metrics` or add `-H "Authorization: Bearer $METRICS_TOKEN"` if `METRICS_TOKEN` is set. |
-| `POST /login` | Verifies a visitor and returns a tenant-bound fast-pass token. Real path uses a Supabase access token. In demo mode only, `student_id`/`password` in the body are accepted. Also enforces the pre-auth window for Tier 1 clients. | `curl -X POST $API/login -H "Authorization: Bearer <supabase_token>" -H "Content-Type: application/json" -d '{"client_id":"org_shop"}'` |
-| `POST /join` | Main queue entrance. Checks client/tier config, validates `return_to`, runs Tier 2 WAF, checks Tier 3 intent token, and places the user in the holding pool, a queue lane, or sends a direct ticket. | Body: `{"client_id":"org_shop","return_to":"https://shop.example/checkout","event_id":"default"}`. Optional headers: `Authorization: Bearer <fast_pass>` and `X-Intent-Token: <intent_jwt>`. Tier 2 clients need browser headers (`User-Agent`, `Sec-Fetch-Mode`). Response includes `session_id` and `lane`. |
+| `POST /login` | Verifies a visitor and returns a tenant-bound fast-pass token. Preferred credential is a client-signed `pre_auth_assertion` JWT (or optionally a Supabase access token) as `Authorization: Bearer`. The assertion may name `client_id`; the body is optional. In demo mode only, `student_id`/`password` in the body are accepted. Also enforces the pre-auth window for Tier 1 clients. | `curl -X POST $API/login -H "Authorization: Bearer <assertion_or_supabase_token>" -H "Content-Type: application/json" -d '{"client_id":"org_shop"}'` |
+| `POST /join` | Main queue entrance. Checks client/tier config, validates `return_to` against the exact origin allow-list, runs Tier 2 WAF, checks Tier 3 intent token, and places the user in the holding pool, a queue lane, or sends a direct ticket. | Body: `{"client_id":"org_shop","return_to":"https://shop.example/checkout","event_id":"default"}`. Optional headers: `Authorization: Bearer <fast_pass>` and `X-Intent-Token: <intent_jwt>`. Tier 2 clients need browser headers (`User-Agent`, `Sec-Fetch-Mode`). Response includes `session_id` and `lane`. |
 | `WS /ws/waiting-room/{lane}/{session_id}` | Opens the live waiting room socket. Sends initial position, pings every 25 seconds, and sends the entry ticket message when it is the visitor's turn. | In JavaScript: `new WebSocket("wss://<api-host>/ws/waiting-room/" + lane + "/" + session_id)` after `/join` succeeds. |
 | `POST /tickets/redeem` | Verifies an entry ticket and marks it as used exactly once. Replays return `409`. | `curl -X POST $API/tickets/redeem -H "Authorization: Bearer <entry_ticket>"` or send `{"ticket":"<entry_ticket>"}` in the JSON body. |
+
+#### Signed waiting-room handoff
+
+A storefront redirects the visitor to the waiting room with query parameters:
+
+| Parameter | Meaning |
+|---|---|
+| `client_id` | Public tenant identifier. |
+| `event_id` | Optional drop identifier (defaults to the tenant's active drop). |
+| `return_to` | Optional checkout URL; its origin must match `allowed_origins`. |
+| `pre_auth_assertion` | Recommended: short-lived tenant-signed assertion. The waiting room exchanges it at `POST /login` for a fast pass. |
+| `pre_auth_token` (or legacy `token`) | An already-exchanged fast-pass JWT, sent as `Authorization: Bearer`. |
+| `intent_token` | Tier 3 only: signed `pre_cart_intent` JWT, sent as `X-Intent-Token`. |
+
+The waiting room strips these secret parameters from the address bar immediately, exchanges the assertion if needed, calls `/join`, and reconnects its WebSocket to `auth_queue` when Tier 3 Go-Live announces the lane transition. The `sdk/` helpers build this URL/handoff for you; see `sdk/README.md`.
 
 ### Admin Endpoints (`/admin`)
 
@@ -308,7 +342,7 @@ Log in with the client's `client_id` and `secret_key` first, then send `Authoriz
 |---|---|---|
 | `POST /client/login` | Logs in a store owner with `client_id` and `secret_key`. Returns a tenant-bound client JWT. | `curl -X POST $API/client/login -H "Content-Type: application/json" -d '{"client_id":"org_shop","secret_key":"<secret>"}'` |
 | `GET /client/config` | Returns the client's drop config: display `name`, redirect URL, allowed origins, start time, auto-start, process rate, pre-auth window, tiers, live status, and drop stage. | `curl $API/client/config -H "Authorization: Bearer $CLIENT_TOKEN"` |
-| `PUT /client/config` | Updates drop settings. Fields: `event_id` (optional), `redirect_url`, `allowed_origins`, `start_time`, `auto_start`, `process_rate`, `pre_auth_window_hours`. | `curl -X PUT $API/client/config -H "Authorization: Bearer $CLIENT_TOKEN" -H "Content-Type: application/json" -d '{"process_rate":50,"auto_start":true}'` |
+| `PUT /client/config` | Updates drop settings. Fields: `event_id` (optional), `redirect_url`, `allowed_origins` (origins only, normalized), `start_time`, `auto_start`, `process_rate`, `pre_auth_window_hours`. Rejects malformed values with `422`. | `curl -X PUT $API/client/config -H "Authorization: Bearer $CLIENT_TOKEN" -H "Content-Type: application/json" -d '{"process_rate":50,"auto_start":true,"allowed_origins":"https://shop.example"}'` |
 | `GET /client/credentials` | Shows the current signing secret, its prefix, and rotation dates so the owner can copy it for SDK setup. | `curl $API/client/credentials -H "Authorization: Bearer $CLIENT_TOKEN"` |
 | `POST /client/go-live` | Starts the client's own drop (Grand Shuffle for Tier 3) for the active or given event. | `curl -X POST "$API/client/go-live?event_id=default" -H "Authorization: Bearer $CLIENT_TOKEN"` |
 | `POST /client/flush/{lane}` | Clears only this client's own queue or holding pool. Valid lanes: `auth_queue`, `fast_lane`, `holding_pool`. | `curl -X POST "$API/client/flush/auth_queue?event_id=default" -H "Authorization: Bearer $CLIENT_TOKEN"` |

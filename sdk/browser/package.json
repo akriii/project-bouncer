@@ -1,0 +1,13 @@
+{
+  "name": "@bouncer/browser",
+  "version": "1.0.0",
+  "description": "Browser handoff SDK for Project Bouncer waiting rooms",
+  "type": "module",
+  "main": "bouncer-browser.js",
+  "exports": {
+    ".": "./bouncer-browser.js"
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}

@@ -1,0 +1,13 @@
+{
+  "name": "@bouncer/node",
+  "version": "1.0.0",
+  "description": "Server-side SDK for Project Bouncer tenants",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js"
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}

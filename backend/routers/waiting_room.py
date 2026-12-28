@@ -79,7 +79,7 @@ async def waiting_room_ws(websocket: WebSocket, lane: str, session_id: str):
                 await websocket.send_json({"status": "ping"})
 
     except WebSocketDisconnect:
-        await manager.disconnect(session_id)
+        await manager.disconnect(session_id, websocket=websocket)
     except Exception as e:
         print(f"WEBSOCKET ERROR FOR {session_id}: {str(e)}", flush=True)
-        await manager.disconnect(session_id)
+        await manager.disconnect(session_id, websocket=websocket)

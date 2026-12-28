@@ -11,6 +11,11 @@ import {
 import { usePolling } from "./utils/usePolling";
 import { useHashSection } from "./utils/useHashSection";
 import { inputClass, selectClass } from "./utils/styles";
+import {
+  normalizeAllowedOrigins,
+  validateAllowedOrigins,
+  validateRedirectUrl,
+} from "./utils/validation";
 import { SidebarLayout } from "./components/layout";
 import {
   Badge,
@@ -125,6 +130,7 @@ export default function AdminDashboard() {
   const [toast, setToast] = useState(null);
 
   const [createForm, setCreateForm] = useState(emptyCreateForm);
+  const [createFieldErrors, setCreateFieldErrors] = useState({});
   const [createError, setCreateError] = useState("");
   const [createBusy, setCreateBusy] = useState(false);
 
@@ -150,6 +156,7 @@ export default function AdminDashboard() {
   const selectNav = (next) => {
     if (next === "provision" && section !== "provision") {
       setCreateForm(emptyCreateForm);
+      setCreateFieldErrors({});
       setCreateError("");
     }
     selectSection(next);
@@ -278,6 +285,25 @@ export default function AdminDashboard() {
   const submitCreate = async (event) => {
     event?.preventDefault();
     setCreateError("");
+    const validationErrors = {};
+    const redirectError = validateRedirectUrl(createForm.redirect_url);
+    if (redirectError) validationErrors.redirect_url = redirectError;
+    const originsError = validateAllowedOrigins(createForm.allowed_origins);
+    if (originsError) validationErrors.allowed_origins = originsError;
+    if (Object.keys(validationErrors).length > 0) {
+      setCreateFieldErrors(validationErrors);
+      setCreateError("Fix the highlighted fields before creating the client.");
+      return;
+    }
+    setCreateFieldErrors({});
+    let normalizedOrigins = "";
+    try {
+      normalizedOrigins = normalizeAllowedOrigins(createForm.allowed_origins);
+    } catch (error) {
+      setCreateFieldErrors({ allowed_origins: error.message });
+      setCreateError(error.message);
+      return;
+    }
     const processRate = Number(createForm.process_rate);
     const preAuthHours = Number(createForm.pre_auth_window_hours);
     if (!createForm.client_id.trim()) {
@@ -307,7 +333,7 @@ export default function AdminDashboard() {
           tiers: createForm.tiers,
           drop: {
             redirect_url: createForm.redirect_url.trim(),
-            allowed_origins: createForm.allowed_origins.trim(),
+            allowed_origins: normalizedOrigins,
             start_time: datetimeLocalToIso(createForm.start_time),
             auto_start: Boolean(createForm.auto_start),
             process_rate: processRate,
@@ -316,6 +342,7 @@ export default function AdminDashboard() {
         },
       });
       setCreateForm(emptyCreateForm);
+      setCreateFieldErrors({});
       setSecretModal({
         title: "Client created",
         clientId: created.client_id,
@@ -981,25 +1008,49 @@ export default function AdminDashboard() {
               </div>
 
               <div className="grid gap-5 sm:grid-cols-2">
-                <Field label="Redirect URL" htmlFor="admin-create-redirect">
+                <Field
+                  label="Redirect URL"
+                  htmlFor="admin-create-redirect"
+                  hint="Where cleared visitors return to checkout. May include a path."
+                  error={createFieldErrors.redirect_url}
+                >
                   <input
                     id="admin-create-redirect"
                     type="url"
                     value={createForm.redirect_url}
-                    onChange={(event) =>
-                      setCreateForm((prev) => ({ ...prev, redirect_url: event.target.value }))
+                    onChange={(event) => {
+                      setCreateForm((prev) => ({ ...prev, redirect_url: event.target.value }));
+                      setCreateFieldErrors((prev) => ({ ...prev, redirect_url: "" }));
+                    }}
+                    onBlur={() =>
+                      setCreateFieldErrors((prev) => ({
+                        ...prev,
+                        redirect_url: validateRedirectUrl(createForm.redirect_url),
+                      }))
                     }
                     placeholder="https://store.example/checkout"
                     className={inputClass}
                   />
                 </Field>
-                <Field label="Allowed origins" htmlFor="admin-create-origins">
+                <Field
+                  label="Allowed origins"
+                  htmlFor="admin-create-origins"
+                  hint="Origins only (no paths), comma-separated."
+                  error={createFieldErrors.allowed_origins}
+                >
                   <input
                     id="admin-create-origins"
                     type="text"
                     value={createForm.allowed_origins}
-                    onChange={(event) =>
-                      setCreateForm((prev) => ({ ...prev, allowed_origins: event.target.value }))
+                    onChange={(event) => {
+                      setCreateForm((prev) => ({ ...prev, allowed_origins: event.target.value }));
+                      setCreateFieldErrors((prev) => ({ ...prev, allowed_origins: "" }));
+                    }}
+                    onBlur={() =>
+                      setCreateFieldErrors((prev) => ({
+                        ...prev,
+                        allowed_origins: validateAllowedOrigins(createForm.allowed_origins),
+                      }))
                     }
                     placeholder="https://store.example"
                     className={inputClass}
@@ -1084,6 +1135,7 @@ export default function AdminDashboard() {
                   variant="secondary"
                   onClick={() => {
                     setCreateForm(emptyCreateForm);
+                    setCreateFieldErrors({});
                     setCreateError("");
                   }}
                   disabled={createBusy}

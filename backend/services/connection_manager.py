@@ -43,10 +43,16 @@ class ConnectionManager:
         if conn:
             await sessions.heartbeat(self.redis, conn.get("client_id", "default_client"), session_id)
 
-    async def disconnect(self, session_id: str):
+    async def disconnect(self, session_id: str, websocket=None):
         client_id = "default_client"
-        if session_id in self.active_connections:
-            client_id = self.active_connections[session_id].get("client_id", "default_client")
+        conn = self.active_connections.get(session_id)
+        if conn is not None:
+            # A lane transition closes the old socket and immediately opens a
+            # new one for the same session. The old handler must not evict the
+            # replacement connection when its close event arrives.
+            if websocket is not None and conn.get("ws") is not websocket:
+                return
+            client_id = conn.get("client_id", "default_client")
             del self.active_connections[session_id]
         await sessions.forget(self.redis, client_id, session_id)
 
@@ -85,7 +91,7 @@ class ConnectionManager:
             try:
                 await ws.send_json(data)
             except Exception:
-                await self.disconnect(target_session)
+                await self.disconnect(target_session, websocket=ws)
 
         # Queue progress broadcast: decrement position for waiting users in the
         # matching client, event and lane. Event scoping matters: two tenants (or
@@ -125,12 +131,14 @@ class ConnectionManager:
                     continue
                 if conn.get("event_id", keys.EVENT_DEFAULT) != event_id:
                     continue
+                payload = {
+                    "status": "waiting",
+                    "message": f"Event {event_id} is now live! Entering queue...",
+                }
+                if data.get("lane"):
+                    payload["lane"] = data["lane"]
                 try:
-                    await conn["ws"].send_json({
-                        "status": "waiting",
-                        "message": f"Event {event_id} is now live! Entering queue...",
-                        "lane": "auth_queue",
-                    })
+                    await conn["ws"].send_json(payload)
                 except Exception:
                     stale_sessions.append(s_id)
             for s_id in stale_sessions:
