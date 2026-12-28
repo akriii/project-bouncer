@@ -10,6 +10,7 @@ from core import redis_keys as keys
 from core.client_config import is_live_value, is_suspended, tenant_secret, tenant_secret_candidates
 from core.events import resolve_event_id
 from core.jwt_keys import decode_fast_pass
+from core.origins import normalize_origin, url_origin
 from core.tiers import has_tier, resolve_tiers
 from core.schemas import JoinRequest
 from middleware.bot_protection import BotProtection
@@ -35,14 +36,22 @@ def is_safe_return_url(return_url: str, allowed_origins_str: Optional[str]) -> b
             hostname = parsed.hostname or ""
             return hostname in ("localhost", "127.0.0.1")
 
-        allowed_list = [o.strip().lower() for o in allowed_origins_str.split(",") if o.strip()]
-        target_origin = f"{parsed.scheme}://{parsed.netloc}".lower()
-        target_host = (parsed.hostname or "").lower()
+        target_origin = url_origin(return_url)
+        if not target_origin:
+            return False
 
-        return any(
-            allowed == target_origin or allowed == target_host or allowed == "*"
-            for allowed in allowed_list
-        )
+        for item in allowed_origins_str.split(","):
+            raw = item.strip()
+            if not raw:
+                continue
+            try:
+                allowed = normalize_origin(raw)
+            except ValueError:
+                # Legacy malformed entries can never match a valid origin.
+                allowed = raw.lower().rstrip("/")
+            if allowed == target_origin:
+                return True
+        return False
     except Exception:
         return False
 

@@ -24,6 +24,18 @@ class FakePipeline:
         self.ops.append(("rename", (src, dst)))
         return self
 
+    def hset(self, key, mapping=None):
+        self.ops.append(("hset", (key, mapping)))
+        return self
+
+    def expire(self, key, ttl):
+        self.ops.append(("expire", (key, ttl)))
+        return self
+
+    def rpush(self, key, *values):
+        self.ops.append(("rpush", (key, values)))
+        return self
+
     async def execute(self):
         for op, args in self.ops:
             if op == "delete":
@@ -31,6 +43,17 @@ class FakePipeline:
                     self.redis.hashes.pop(key, None)
                     self.redis.kv.pop(key, None)
                     self.redis.sets.pop(key, None)
+            elif op == "hset":
+                key, mapping = args
+                self.redis.hashes.setdefault(key, {}).update(
+                    {field: str(value) for field, value in (mapping or {}).items()}
+                )
+            elif op == "expire":
+                key, ttl = args
+                self.redis.expirations[key] = int(ttl)
+            elif op == "rpush":
+                key, values = args
+                self.redis.lists.setdefault(key, []).extend(str(value) for value in values)
             elif op == "sadd":
                 key, values = args
                 self.redis.sets.setdefault(key, set()).update(values)

@@ -11,6 +11,11 @@ import {
 import { usePolling } from "./utils/usePolling";
 import { useHashSection } from "./utils/useHashSection";
 import { inputClass, selectClass } from "./utils/styles";
+import {
+  normalizeAllowedOrigins,
+  validateAllowedOrigins,
+  validateRedirectUrl,
+} from "./utils/validation";
 import { SidebarLayout } from "./components/layout";
 import {
   Badge,
@@ -103,6 +108,7 @@ export default function ClientDashboard() {
 
   const [config, setConfig] = useState(null);
   const [draft, setDraft] = useState(emptyDraft);
+  const [fieldErrors, setFieldErrors] = useState({});
   const [metrics, setMetrics] = useState(null);
   const [credentials, setCredentials] = useState(null);
   const [loading, setLoading] = useState(Boolean(token));
@@ -132,6 +138,7 @@ export default function ClientDashboard() {
     setMetrics(null);
     setCredentials(null);
     setDraft(emptyDraft);
+    setFieldErrors({});
     setShowSecret(false);
     setPageError("");
     setConfigError("");
@@ -225,9 +232,28 @@ export default function ClientDashboard() {
     }
   };
 
+  const validateDraftFields = () => {
+    const errors = {};
+    const redirectError = validateRedirectUrl(draft.redirect_url);
+    if (redirectError) errors.redirect_url = redirectError;
+    const originsError = validateAllowedOrigins(draft.allowed_origins);
+    if (originsError) errors.allowed_origins = originsError;
+    if (draft.start_time && !datetimeLocalToIso(draft.start_time)) {
+      errors.start_time = "Start time is not a valid date and time.";
+    }
+    return errors;
+  };
+
   const saveConfig = async (event) => {
     event.preventDefault();
     setConfigError("");
+
+    const errors = validateDraftFields();
+    if (Object.keys(errors).length > 0) {
+      setFieldErrors(errors);
+      setConfigError("Fix the highlighted fields before saving.");
+      return;
+    }
 
     const processRate = Number(draft.process_rate);
     const preAuthHours = Number(draft.pre_auth_window_hours);
@@ -239,11 +265,9 @@ export default function ClientDashboard() {
       setConfigError("Pre-auth window must be a whole number between 1 and 120 hours.");
       return;
     }
-    if (draft.start_time && !datetimeLocalToIso(draft.start_time)) {
-      setConfigError("Start time is not a valid date and time.");
-      return;
-    }
 
+    const normalizedOrigins = normalizeAllowedOrigins(draft.allowed_origins);
+    setFieldErrors({});
     setSaving(true);
     try {
       const updated = await apiRequest("/client/config", {
@@ -252,7 +276,7 @@ export default function ClientDashboard() {
         body: {
           event_id: config?.event_id,
           redirect_url: draft.redirect_url.trim(),
-          allowed_origins: draft.allowed_origins.trim(),
+          allowed_origins: normalizedOrigins,
           start_time: datetimeLocalToIso(draft.start_time),
           auto_start: Boolean(draft.auto_start),
           process_rate: processRate,
@@ -452,6 +476,53 @@ export default function ClientDashboard() {
 
   const displayName = config.name || clientId;
   const waitingRoomUrl = `${window.location.origin}/?client_id=${encodeURIComponent(clientId)}`;
+  const eventId = config.event_id || "default";
+  const handoffParams = new URLSearchParams({
+    client_id: clientId,
+    event_id: eventId,
+  });
+  if (config.redirect_url) handoffParams.set("return_to", config.redirect_url);
+  handoffParams.set("pre_auth_assertion", "<PRE_AUTH_ASSERTION>");
+  if ((config.tiers || []).includes("tier3_lottery")) {
+    handoffParams.set("intent_token", "<INTENT_TOKEN>");
+  }
+  const handoffUrlTemplate = `${window.location.origin}/?${handoffParams.toString()}`;
+  const browserSdkSnippet = `import { startWaitingRoom } from "./bouncer-browser.js"; // copy from sdk/browser/
+
+startWaitingRoom({
+  waitingRoomUrl: "${window.location.origin}/",
+  clientId: "${clientId}",
+  assertion: visitorAssertion, // signed by your backend
+  intentToken: tier3IntentToken, // Tier 3 only
+  returnTo: "${config.redirect_url || "https://your-store.example/checkout"}",
+  eventId: "${eventId}",
+});`;
+  const hasTier3 = (config.tiers || []).includes("tier3_lottery");
+  const serverSdkSnippet = `from bouncer_sdk import sign_pre_auth_assertion${
+    hasTier3 ? ", sign_intent_token" : ""
+  }
+
+assertion = sign_pre_auth_assertion(
+    BOUNCER_SECRET, "${clientId}", subject=user_id, ttl_seconds=300
+)${
+    hasTier3
+      ? `\nintent = sign_intent_token(\n    BOUNCER_SECRET, "${clientId}", subject=user_id, event_id="${eventId}"\n)`
+      : ""
+  }`;
+  const nodeServerSdkSnippet = `import { signPreAuthAssertion${
+    hasTier3 ? ", signIntentToken" : ""
+  } } from "@bouncer/node";
+
+const assertion = signPreAuthAssertion(
+  process.env.BOUNCER_SECRET,
+  "${clientId}",
+  userId,
+  { ttlSeconds: 300 }
+);${
+    hasTier3
+      ? `\nconst intent = signIntentToken(\n  process.env.BOUNCER_SECRET,\n  "${clientId}",\n  userId,\n  { eventId: "${eventId}", ttlSeconds: 300 }\n);`
+      : ""
+  }`;
   const maskedSecret = credentials?.secret_key
     ? `${credentials.key_prefix || credentials.secret_key.slice(0, 8)}${"•".repeat(20)}`
     : "Loading…";
@@ -636,13 +707,21 @@ export default function ClientDashboard() {
                 label="Redirect URL"
                 htmlFor="client-redirect-url"
                 hint="Where cleared visitors go after receiving their entry ticket. Must be an absolute http(s) URL."
+                error={fieldErrors.redirect_url}
               >
                 <input
                   id="client-redirect-url"
                   type="url"
                   value={draft.redirect_url}
-                  onChange={(event) =>
-                    setDraft((prev) => ({ ...prev, redirect_url: event.target.value }))
+                  onChange={(event) => {
+                    setDraft((prev) => ({ ...prev, redirect_url: event.target.value }));
+                    setFieldErrors((prev) => ({ ...prev, redirect_url: "" }));
+                  }}
+                  onBlur={() =>
+                    setFieldErrors((prev) => ({
+                      ...prev,
+                      redirect_url: validateRedirectUrl(draft.redirect_url),
+                    }))
                   }
                   placeholder="https://your-store.example/checkout"
                   className={inputClass}
@@ -651,14 +730,22 @@ export default function ClientDashboard() {
               <Field
                 label="Allowed origins"
                 htmlFor="client-allowed-origins"
-                hint="Comma-separated storefront origins allowed to call the queue, e.g. https://your-store.example"
+                hint="Comma-separated origins only (no paths), e.g. https://your-store.example"
+                error={fieldErrors.allowed_origins}
               >
                 <input
                   id="client-allowed-origins"
                   type="text"
                   value={draft.allowed_origins}
-                  onChange={(event) =>
-                    setDraft((prev) => ({ ...prev, allowed_origins: event.target.value }))
+                  onChange={(event) => {
+                    setDraft((prev) => ({ ...prev, allowed_origins: event.target.value }));
+                    setFieldErrors((prev) => ({ ...prev, allowed_origins: "" }));
+                  }}
+                  onBlur={() =>
+                    setFieldErrors((prev) => ({
+                      ...prev,
+                      allowed_origins: validateAllowedOrigins(draft.allowed_origins),
+                    }))
                   }
                   placeholder="https://your-store.example"
                   className={inputClass}
@@ -669,14 +756,16 @@ export default function ClientDashboard() {
                   label="Start time"
                   htmlFor="client-start-time"
                   hint="Shown in your local timezone. Leave blank for manual Go-Live only."
+                  error={fieldErrors.start_time}
                 >
                   <input
                     id="client-start-time"
                     type="datetime-local"
                     value={draft.start_time}
-                    onChange={(event) =>
-                      setDraft((prev) => ({ ...prev, start_time: event.target.value }))
-                    }
+                    onChange={(event) => {
+                      setDraft((prev) => ({ ...prev, start_time: event.target.value }));
+                      setFieldErrors((prev) => ({ ...prev, start_time: "" }));
+                    }}
                     className={inputClass}
                   />
                 </Field>
@@ -753,6 +842,7 @@ export default function ClientDashboard() {
                   onClick={() => {
                     setDraft(configToDraft(config));
                     setConfigError("");
+                    setFieldErrors({});
                   }}
                   disabled={saving}
                 >
@@ -886,6 +976,62 @@ export default function ClientDashboard() {
                     {waitingRoomUrl}
                   </code>
                   <CopyButton value={waitingRoomUrl} />
+                </div>
+              </div>
+              <div>
+                <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-subtle">
+                  Signed handoff URL template
+                </p>
+                <div className="mt-2 flex items-start gap-2 rounded-lg border border-line/50 bg-canvas-deep/45 p-3">
+                  <code className="min-w-0 flex-1 break-all text-xs text-ink">
+                    {handoffUrlTemplate}
+                  </code>
+                  <CopyButton value={handoffUrlTemplate} />
+                </div>
+                <p className="mt-2 text-xs text-subtle">
+                  Replace the placeholders with signed tokens from your backend. The waiting room
+                  strips them from the address bar, exchanges the assertion for a fast pass, and
+                  sends the correct headers to Bouncer. A pre-exchanged{" "}
+                  <code className="text-ink">pre_auth_token</code> is also accepted.
+                </p>
+              </div>
+              <div>
+                <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-subtle">
+                  Browser SDK
+                </p>
+                <div className="mt-2 rounded-lg border border-line/50 bg-canvas-deep/45 p-3">
+                  <pre className="overflow-x-auto whitespace-pre text-xs leading-relaxed text-ink">
+                    {browserSdkSnippet}
+                  </pre>
+                  <div className="mt-3">
+                    <CopyButton value={browserSdkSnippet} label="Copy browser snippet" />
+                  </div>
+                </div>
+              </div>
+              <div>
+                <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-subtle">
+                  Server SDK · Python
+                </p>
+                <div className="mt-2 rounded-lg border border-line/50 bg-canvas-deep/45 p-3">
+                  <pre className="overflow-x-auto whitespace-pre text-xs leading-relaxed text-ink">
+                    {serverSdkSnippet}
+                  </pre>
+                  <div className="mt-3">
+                    <CopyButton value={serverSdkSnippet} label="Copy Python snippet" />
+                  </div>
+                </div>
+              </div>
+              <div>
+                <p className="text-[11px] font-semibold uppercase tracking-[0.14em] text-subtle">
+                  Server SDK · Node.js
+                </p>
+                <div className="mt-2 rounded-lg border border-line/50 bg-canvas-deep/45 p-3">
+                  <pre className="overflow-x-auto whitespace-pre text-xs leading-relaxed text-ink">
+                    {nodeServerSdkSnippet}
+                  </pre>
+                  <div className="mt-3">
+                    <CopyButton value={nodeServerSdkSnippet} label="Copy Node.js snippet" />
+                  </div>
                 </div>
               </div>
             </div>

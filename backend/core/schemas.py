@@ -67,6 +67,15 @@ class ClientConfigUpdateRequest(BaseModel):
             raise ValueError("redirect_url must be an absolute http(s) URL")
         return value
 
+    @field_validator("allowed_origins")
+    @classmethod
+    def validate_allowed_origins(cls, value: Optional[str]) -> Optional[str]:
+        if value is None:
+            return None
+        from core.origins import normalize_allowed_origins
+
+        return normalize_allowed_origins(value)
+
     @field_validator("start_time")
     @classmethod
     def validate_start_time(cls, value: Optional[str]) -> Optional[str]:
@@ -100,6 +109,13 @@ class DropConfigPayload(BaseModel):
         if parsed.scheme not in ("http", "https") or not parsed.netloc:
             raise ValueError("redirect_url must be an absolute http(s) URL")
         return value
+
+    @field_validator("allowed_origins")
+    @classmethod
+    def validate_allowed_origins(cls, value: str) -> str:
+        from core.origins import normalize_allowed_origins
+
+        return normalize_allowed_origins(value)
 
     @field_validator("start_time")
     @classmethod

@@ -12,6 +12,7 @@ from typing import Optional
 from urllib.parse import urlparse
 
 from core.crypto import generate_secret, secret_prefix
+from core.origins import normalize_allowed_origins
 from core.redis_utils import decode_hash
 from core.tiers import TIER_FLAGS, is_known_tier
 from core.time_utils import to_utc_datetime
@@ -358,7 +359,9 @@ class TenantService:
             normalized["redirect_url"] = redirect_url
 
         if "allowed_origins" in fields:
-            normalized["allowed_origins"] = fields["allowed_origins"] or ""
+            normalized["allowed_origins"] = normalize_allowed_origins(
+                fields["allowed_origins"] or ""
+            )
 
         if "start_time" in fields:
             try:

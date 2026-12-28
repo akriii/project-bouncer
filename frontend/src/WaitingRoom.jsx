@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from "react";
+import { API_BASE } from "./utils/api";
 
-const API_BASE = import.meta.env.VITE_API_URL || "http://localhost:8000";
 const WS_BASE = API_BASE.replace(/^http/, "ws");
 
 const LANE_INFO = {
@@ -30,6 +30,15 @@ const LANE_INFO = {
   },
 };
 
+function errorDetail(payload, status) {
+  const detail = payload?.detail;
+  if (typeof detail === "string" && detail) return detail;
+  if (Array.isArray(detail)) {
+    return detail.map((item) => item?.msg || String(item)).join("; ");
+  }
+  return `Server returned ${status}`;
+}
+
 function BrandMark({ className = "h-5 w-5" }) {
   return (
     <svg
@@ -54,12 +63,15 @@ export default function WaitingRoom() {
 
   const wsRef = useRef(null);
   const hasJoined = useRef(false);
+  const finishedRef = useRef(false);
   const validatedReturnUrlRef = useRef("http://localhost:8001/checkout");
   const sessionInfoRef = useRef({ lane: "", sessionId: "" });
   const reconnectAttemptsRef = useRef(0);
+  const reconnectTimerRef = useRef(null);
   const establishWebSocketRef = useRef(null);
 
   const redirectWithTicket = useCallback((ticket) => {
+    finishedRef.current = true;
     setStatus("cleared");
     const targetUrl = validatedReturnUrlRef.current;
     try {
@@ -77,18 +89,41 @@ export default function WaitingRoom() {
   }, []);
 
   const establishWebSocket = useCallback((targetLane, sessionId) => {
-    if (wsRef.current) {
-      wsRef.current.close();
-    }
+    if (finishedRef.current) return;
 
     const wsUrl = `${WS_BASE}/ws/waiting-room/${targetLane}/${sessionId}`;
     const ws = new WebSocket(wsUrl);
+    const previousWs = wsRef.current;
     wsRef.current = ws;
+    if (previousWs) {
+      previousWs.close();
+    }
+
+    ws.onopen = () => {
+      if (wsRef.current === ws) {
+        reconnectAttemptsRef.current = 0;
+      }
+    };
 
     ws.onmessage = (event) => {
+      if (wsRef.current !== ws) return;
       try {
         const wsData = JSON.parse(event.data);
         if (wsData.status === "waiting") {
+          const nextLane = wsData.lane;
+          if (nextLane && nextLane !== sessionInfoRef.current.lane) {
+            // Tier 3 Go-Live moved this session from holding_pool to the
+            // active queue. The backend validates the lane on reconnect, so
+            // open a fresh socket for the new lane and drop the old one.
+            sessionInfoRef.current = {
+              ...sessionInfoRef.current,
+              lane: nextLane,
+            };
+            setLane(nextLane);
+            setPosition(wsData.position ?? 0);
+            establishWebSocketRef.current?.(nextLane, sessionId);
+            return;
+          }
           if (wsData.position !== undefined) {
             setPosition(wsData.position);
           } else if (wsData.progress) {
@@ -100,11 +135,14 @@ export default function WaitingRoom() {
             });
           }
         } else if (wsData.status === "cleared") {
+          wsRef.current = null;
           ws.close();
           redirectWithTicket(wsData.entry_ticket);
         } else if (wsData.status === "error") {
+          finishedRef.current = true;
           setStatus("error");
           setErrorMessage(wsData.message || "An error occurred in waiting room.");
+          wsRef.current = null;
           ws.close();
         }
       } catch (e) {
@@ -113,22 +151,37 @@ export default function WaitingRoom() {
     };
 
     ws.onclose = () => {
-      // Reconnect if closed unexpectedly while still waiting
-      if (status !== "cleared" && reconnectAttemptsRef.current < 5) {
-        reconnectAttemptsRef.current += 1;
-        const delay = Math.min(1000 * Math.pow(2, reconnectAttemptsRef.current), 8000);
-        setTimeout(() => {
-          if (sessionInfoRef.current.sessionId && establishWebSocketRef.current) {
-            establishWebSocketRef.current(sessionInfoRef.current.lane, sessionInfoRef.current.sessionId);
-          }
-        }, delay);
+      if (wsRef.current !== ws) return;
+      wsRef.current = null;
+      if (finishedRef.current) return;
+      if (reconnectAttemptsRef.current >= 5) {
+        finishedRef.current = true;
+        setStatus("error");
+        setErrorMessage("Lost connection to the waiting room. Please refresh or return to the store.");
+        return;
       }
+      reconnectAttemptsRef.current += 1;
+      const delay = Math.min(1000 * Math.pow(2, reconnectAttemptsRef.current), 8000);
+      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+      reconnectTimerRef.current = setTimeout(() => {
+        if (
+          !finishedRef.current &&
+          wsRef.current === null &&
+          sessionInfoRef.current.sessionId &&
+          establishWebSocketRef.current
+        ) {
+          establishWebSocketRef.current(
+            sessionInfoRef.current.lane,
+            sessionInfoRef.current.sessionId
+          );
+        }
+      }, delay);
     };
 
     ws.onerror = () => {
       // On error, let onclose handle reconnection
     };
-  }, [status, redirectWithTicket]);
+  }, [redirectWithTicket]);
 
   useEffect(() => {
     establishWebSocketRef.current = establishWebSocket;
@@ -142,12 +195,64 @@ export default function WaitingRoom() {
       try {
         const headers = { "Content-Type": "application/json" };
         const urlParams = new URLSearchParams(window.location.search);
-        const handoffToken = urlParams.get("token");
+        let preAuthToken =
+          urlParams.get("pre_auth_token") || urlParams.get("token");
+        const preAuthAssertion = urlParams.get("pre_auth_assertion");
+        const intentToken = urlParams.get("intent_token");
         const returnUrl = urlParams.get("return_to");
+        const eventId = urlParams.get("event_id");
         const clientId = urlParams.get("client_id") || "default_client";
 
-        if (handoffToken) {
-          headers["Authorization"] = `Bearer ${handoffToken}`;
+        // Remove tokens from the address bar/history as soon as they are read
+        // so they do not leak via screenshots, history, or Referer headers.
+        const cleanUrl = new URL(window.location.href);
+        let stripped = false;
+        for (const key of [
+          "pre_auth_token",
+          "pre_auth_assertion",
+          "intent_token",
+          "token",
+        ]) {
+          if (cleanUrl.searchParams.has(key)) {
+            cleanUrl.searchParams.delete(key);
+            stripped = true;
+          }
+        }
+        if (stripped) {
+          window.history.replaceState(
+            window.history.state,
+            "",
+            `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`
+          );
+        }
+
+        // Client-signed pre-auth assertions are exchanged here, on Bouncer's
+        // waiting-room origin, so a storefront does not need CORS access to the
+        // Bouncer API. The resulting fast-pass token is tenant-bound.
+        if (!preAuthToken && preAuthAssertion) {
+          const loginResponse = await fetch(`${API_BASE}/login`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              Authorization: `Bearer ${preAuthAssertion}`,
+            },
+            body: JSON.stringify({ client_id: clientId }),
+          });
+          const loginData = await loginResponse.json().catch(() => ({}));
+          if (!loginResponse.ok) {
+            throw new Error(errorDetail(loginData, loginResponse.status));
+          }
+          if (!loginData.access_token) {
+            throw new Error("Bouncer login did not return a fast-pass token.");
+          }
+          preAuthToken = loginData.access_token;
+        }
+
+        if (preAuthToken) {
+          headers["Authorization"] = `Bearer ${preAuthToken}`;
+        }
+        if (intentToken) {
+          headers["X-Intent-Token"] = intentToken;
         }
 
         const response = await fetch(`${API_BASE}/join`, {
@@ -155,13 +260,14 @@ export default function WaitingRoom() {
           headers: headers,
           body: JSON.stringify({
             client_id: clientId,
+            event_id: eventId || undefined,
             return_to: returnUrl || undefined,
           }),
         });
 
         if (!response.ok) {
           const errData = await response.json().catch(() => ({}));
-          throw new Error(errData.detail || `Server returned ${response.status}`);
+          throw new Error(errorDetail(errData, response.status));
         }
 
         const data = await response.json();
@@ -182,17 +288,24 @@ export default function WaitingRoom() {
         sessionInfoRef.current = { lane: data.lane, sessionId: data.session_id };
         establishWebSocket(data.lane, data.session_id);
       } catch (err) {
+        finishedRef.current = true;
         setStatus("error");
         setErrorMessage(err.message || "Failed to connect to Bouncer.");
       }
     };
 
     connectToBouncer();
-
-    return () => {
-      if (wsRef.current) wsRef.current.close();
-    };
   }, [establishWebSocket, redirectWithTicket]);
+
+  useEffect(
+    () => () => {
+      if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
+      const ws = wsRef.current;
+      wsRef.current = null;
+      if (ws) ws.close();
+    },
+    []
+  );
 
   const getEstimatedTime = () => {
     if (typeof position !== "number" || position === 0) return "Calculating...";
@@ -348,7 +461,7 @@ export default function WaitingRoom() {
                 {errorMessage}
               </p>
               <p className="mt-3 max-w-md text-xs leading-relaxed text-white/35">
-                Refresh this page to rejoin the waiting room.
+                Refresh this page to rejoin, or return to the store to start a fresh session.
               </p>
             </div>
           )}

@@ -134,12 +134,6 @@ def validate_runtime_secrets() -> None:
     if not BOUNCER_ENCRYPTION_KEY:
         problems.append("BOUNCER_ENCRYPTION_KEY must be set to encrypt tenant secrets at rest")
 
-    if REQUIRE_SHOPPER_AUTH and not (SUPABASE_JWKS_URL or SUPABASE_URL or SUPABASE_JWT_SECRET):
-        problems.append(
-            "SUPABASE_URL (or SUPABASE_JWKS_URL / SUPABASE_JWT_SECRET) is required when "
-            "BOUNCER_REQUIRE_SHOPPER_AUTH=true"
-        )
-
     if problems:
         raise RuntimeError(
             "Insecure backend configuration (set BOUNCER_DEMO_MODE=true only for local demos): "
@@ -148,6 +142,7 @@ def validate_runtime_secrets() -> None:
 
     if not (SUPABASE_JWKS_URL or SUPABASE_URL or SUPABASE_JWT_SECRET):
         logger.warning(
-            "Supabase Auth is not configured: POST /login will reject shoppers outside demo "
-            "mode. Set SUPABASE_URL (recommended) or SUPABASE_JWKS_URL / SUPABASE_JWT_SECRET."
+            "Supabase Auth is not configured: POST /login accepts client-signed pre-auth "
+            "assertions only. Set SUPABASE_URL (recommended) or SUPABASE_JWKS_URL / "
+            "SUPABASE_JWT_SECRET to also accept Supabase access tokens."
         )

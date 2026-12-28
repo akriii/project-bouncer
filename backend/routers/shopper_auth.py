@@ -7,8 +7,17 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from core.config import DEV_USERS, demo_mode_enabled
-from core.client_config import is_suspended, pre_auth_window_hours
+from core.client_config import (
+    is_suspended,
+    pre_auth_window_hours,
+    tenant_secret_candidates,
+)
 from core.jwt_keys import FAST_PASS_TTL_SECONDS, encode_fast_pass
+from core.pre_auth import (
+    PreAuthAssertionError,
+    peek_pre_auth_assertion,
+    verify_pre_auth_assertion,
+)
 from core.schemas import LoginRequest
 from core.supabase_auth import (
     ShopperAuthError,
@@ -35,15 +44,53 @@ def verify_credentials(student_id: Optional[str], password: Optional[str]) -> bo
     return expected is not None and secrets.compare_digest(expected, password)
 
 
+def _resolve_client_id(
+    body: Optional[LoginRequest],
+    credentials: Optional[HTTPAuthorizationCredentials],
+) -> str:
+    """Resolve the tenant, allowing an assertion to name its own client_id."""
+    if body is not None and "client_id" in getattr(body, "model_fields_set", set()):
+        if body.client_id:
+            return body.client_id
+    if credentials and credentials.credentials:
+        claims = peek_pre_auth_assertion(credentials.credentials)
+        if claims and isinstance(claims.get("client_id"), str) and claims["client_id"]:
+            return claims["client_id"]
+    if body and body.client_id:
+        return body.client_id
+    return "default_client"
+
+
 def _resolve_identity(
     request: Request,
     body: Optional[LoginRequest],
     credentials: Optional[HTTPAuthorizationCredentials],
+    *,
+    client_id: str,
+    cfg: dict,
 ) -> ShopperIdentity:
-    """Prefer a real Supabase access token; fall back to demo users only."""
+    """Verify a client-signed assertion or a real Supabase access token.
+
+    Demo username/password credentials remain a demo-mode-only fallback.
+    """
     if credentials and credentials.credentials:
+        token = credentials.credentials
+        if peek_pre_auth_assertion(token) is not None:
+            secrets = tenant_secret_candidates(cfg, client_id, purpose="pre_auth")
+            try:
+                payload = verify_pre_auth_assertion(
+                    token, client_id=client_id, secrets=secrets
+                )
+            except PreAuthAssertionError as exc:
+                raise HTTPException(status_code=exc.status_code, detail=str(exc))
+            return ShopperIdentity(
+                subject=str(payload["sub"]),
+                email=payload.get("email"),
+                provider="client_assertion",
+                claims=payload,
+            )
         try:
-            return verify_supabase_token(credentials.credentials)
+            return verify_supabase_token(token)
         except ShopperAuthError as exc:
             raise HTTPException(status_code=401, detail=str(exc))
 
@@ -64,7 +111,10 @@ def _resolve_identity(
         )
     raise HTTPException(
         status_code=401,
-        detail="Sign in required: send a Supabase access token as a Bearer credential.",
+        detail=(
+            "Sign in required: send a client-signed pre-auth assertion or a "
+            "Supabase access token as a Bearer credential."
+        ),
     )
 
 
@@ -74,12 +124,17 @@ async def pre_warm_login(
     body: Optional[LoginRequest] = None,
     credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
 ):
-    """Exchange a verified shopper identity for a tenant-bound fast-pass token.
+    """Exchange a verified visitor identity for a tenant-bound fast-pass token.
 
-    The real path is ``Authorization: Bearer <supabase access token>``. The JSON
-    body is only accepted in demo mode (``BOUNCER_DEMO_MODE=true``).
+    Preferred paths (``Authorization: Bearer``):
+
+    * a tenant-signed ``pre_auth_assertion`` JWT (client backend → Bouncer), or
+    * a Supabase access token (backward-compatible deployment option).
+
+    The JSON username/password body is only accepted in demo mode
+    (``BOUNCER_DEMO_MODE=true``).
     """
-    client_id = (body.client_id if body and body.client_id else "default_client")
+    client_id = _resolve_client_id(body, credentials)
     redis = request.app.state.redis
 
     await enforce_login_rate_limit(
@@ -95,7 +150,9 @@ async def pre_warm_login(
         raise HTTPException(status_code=403, detail="This client's drop is currently suspended.")
 
     tiers = resolve_tiers(client_id, cfg)
-    identity = _resolve_identity(request, body, credentials)
+    identity = _resolve_identity(
+        request, body, credentials, client_id=client_id, cfg=cfg
+    )
 
     # If the client subscribed to Tier 1, enforce the pre-auth collection window.
     if "tier1_queue" in tiers:
