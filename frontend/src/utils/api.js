@@ -19,7 +19,7 @@ function extractDetail(data, fallback) {
     return data.detail
       .map((item) => item?.msg || item?.message || String(item))
       .filter(Boolean)
-      .join("; ") || fallback;
+      .join(". ") || fallback;
   }
   if (typeof data.message === "string") return data.message;
   return fallback;

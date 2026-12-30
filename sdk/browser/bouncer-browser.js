@@ -20,7 +20,7 @@ export class BouncerBrowserError extends Error {
 }
 
 export function buildWaitingRoomUrl({
-  waitingRoomUrl = `${globalThis.location?.origin || ""}/`,
+  waitingRoomUrl = `${globalThis.location?.origin || ""}/waiting-room`,
   clientId,
   eventId,
   returnTo,
@@ -106,7 +106,7 @@ export function startWaitingRoom({
   location = globalThis.location,
 } = {}) {
   const url = buildWaitingRoomUrl({
-    waitingRoomUrl: waitingRoomUrl || `${location?.origin || ""}/`,
+    waitingRoomUrl: waitingRoomUrl || `${location?.origin || ""}/waiting-room`,
     clientId,
     eventId,
     returnTo,

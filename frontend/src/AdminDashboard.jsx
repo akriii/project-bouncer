@@ -21,6 +21,7 @@ import {
   Badge,
   BigStat,
   Button,
+  Callout,
   Card,
   ConfirmDialog,
   CopyButton,
@@ -53,7 +54,7 @@ const NAV_GROUPS = [
 const SECTION_META = {
   overview: {
     title: "Platform overview",
-    description: "High-level platform health and subscription distribution across all clients.",
+    description: "High level platform health and subscription distribution across all clients.",
   },
   clients: {
     title: "Clients",
@@ -319,7 +320,7 @@ export default function AdminDashboard() {
       return;
     }
     if (!Number.isInteger(preAuthHours) || preAuthHours < 1 || preAuthHours > 120) {
-      setCreateError("Pre-auth window must be a whole number between 1 and 120 hours.");
+      setCreateError("Preauth window must be a whole number between 1 and 120 hours.");
       return;
     }
     setCreateBusy(true);
@@ -436,7 +437,7 @@ export default function AdminDashboard() {
         notify(
           succeeded
             ? `${data.message}${suffix}`
-            : data?.message || "Go-Live could not be started.",
+            : data?.message || "Go Live could not be started.",
           succeeded ? "live" : "accent"
         );
         await fetchDetail(detail.client_id);
@@ -494,7 +495,7 @@ export default function AdminDashboard() {
           secretKey: data.secret_key,
           note: `The previous secret stays valid until ${formatDateTime(
             data.previous_valid_until
-          )}. Copy the new secret now — it will not be shown again.`,
+          )}. Copy the new secret now. It will not be shown again.`,
         });
         notify(`Secret rotated for ${data.client_id}.`, "live");
         await loadDashboard();
@@ -509,7 +510,7 @@ export default function AdminDashboard() {
       confirmLabel: "Revoke sessions",
       tone: "danger",
       message:
-        "Every signed-in client dashboard token for this client is invalidated immediately. Admin sessions and visitor waiting-room sessions are unaffected.",
+        "Every client dashboard session token for this client is invalidated immediately. Admin sessions and visitor waiting room sessions are unaffected.",
       action: async () => {
         const data = await apiRequest(
           `/admin/clients/${encodeURIComponent(detail.client_id)}/revoke-sessions`,
@@ -668,7 +669,7 @@ export default function AdminDashboard() {
               <SectionHeader
                 eyebrow="Subscriptions"
                 title="Tier distribution"
-                description="Tiers are modular add-ons; one client can subscribe to any combination."
+                description="Tiers are modular. One client can subscribe to any combination."
               />
               <div className="grid gap-5 lg:grid-cols-3">
                 {[
@@ -852,7 +853,7 @@ export default function AdminDashboard() {
                           </td>
                           <td className="max-w-[220px] px-4 py-3.5">
                             <p className="truncate text-xs text-muted" title={client.redirect_url}>
-                              {client.redirect_url || "—"}
+                              {client.redirect_url || "Not set"}
                             </p>
                           </td>
                           <td className="px-4 py-3.5 text-right">
@@ -931,7 +932,7 @@ export default function AdminDashboard() {
         ) : null}
 
         {section === "provision" ? (
-          <Card className="max-w-3xl p-6 sm:p-7">
+          <Card className="p-6 sm:p-7">
             <SectionHeader
               eyebrow="Admin provisioning"
               title="Provision a new client"
@@ -942,12 +943,17 @@ export default function AdminDashboard() {
                 {createError}
               </Notice>
             ) : null}
+            <Callout title="Important before you create" className="mb-6">
+              Bouncer generates the client&apos;s signing secret and shows it only once after this
+              form is submitted. Copy it immediately and share it securely with the client. Tiers
+              and drop settings can be changed later.
+            </Callout>
             <form onSubmit={submitCreate} className="space-y-5">
               <div className="grid gap-5 sm:grid-cols-2">
                 <Field
                   label="Client ID"
                   htmlFor="admin-create-client-id"
-                  hint="3–64 chars: letters, numbers, underscore, hyphen."
+                  hint="3 to 64 characters. Use letters, numbers, underscores, and hyphens."
                 >
                   <input
                     id="admin-create-client-id"
@@ -976,16 +982,16 @@ export default function AdminDashboard() {
               </div>
 
               <div>
-                <p className="mb-2 text-[11px] font-semibold uppercase tracking-[0.12em] text-muted">
+                <p className="mb-2 text-xs font-semibold uppercase tracking-[0.12em] text-muted">
                   Subscribed tiers
                 </p>
-                <div className="grid gap-2 sm:grid-cols-3">
+                <div className="grid gap-3 sm:grid-cols-3">
                   {TIER_OPTIONS.map((tier) => {
                     const checked = createForm.tiers.includes(tier.value);
                     return (
                       <label
                         key={tier.value}
-                        className="flex cursor-pointer items-start gap-2.5 rounded-xl border border-line/50 bg-canvas-deep/30 p-3 transition hover:bg-surface-raised/45"
+                        className="flex cursor-pointer items-start gap-3 rounded-xl border border-line-strong/40 bg-canvas-deep/30 p-4 transition hover:bg-surface-raised/45"
                       >
                         <input
                           type="checkbox"
@@ -994,10 +1000,10 @@ export default function AdminDashboard() {
                           className="mt-0.5 h-4 w-4 accent-accent"
                         />
                         <span>
-                          <span className="block text-xs font-semibold text-ink">
+                          <span className="block text-sm font-semibold text-ink">
                             {tier.label}
                           </span>
-                          <span className="mt-0.5 block text-[11px] leading-4 text-subtle">
+                          <span className="mt-1 block text-sm leading-relaxed text-muted">
                             {tier.hint}
                           </span>
                         </span>
@@ -1035,7 +1041,7 @@ export default function AdminDashboard() {
                 <Field
                   label="Allowed origins"
                   htmlFor="admin-create-origins"
-                  hint="Origins only (no paths), comma-separated."
+                  hint="Origins only (no paths), separated by commas."
                   error={createFieldErrors.allowed_origins}
                 >
                   <input
@@ -1059,7 +1065,11 @@ export default function AdminDashboard() {
               </div>
 
               <div className="grid gap-5 sm:grid-cols-2">
-                <Field label="Start time" htmlFor="admin-create-start">
+                <Field
+                  label="Start time"
+                  htmlFor="admin-create-start"
+                  hint="Leave blank for manual Go Live only."
+                >
                   <input
                     id="admin-create-start"
                     type="datetime-local"
@@ -1070,7 +1080,11 @@ export default function AdminDashboard() {
                     className={inputClass}
                   />
                 </Field>
-                <Field label="Process rate (visitors / second)" htmlFor="admin-create-rate">
+                <Field
+                  label="Process rate (visitors / second)"
+                  htmlFor="admin-create-rate"
+                  hint="Visitors cleared per second, shared across all API replicas."
+                >
                   <input
                     id="admin-create-rate"
                     type="number"
@@ -1088,7 +1102,11 @@ export default function AdminDashboard() {
               </div>
 
               <div className="grid gap-5 sm:grid-cols-2">
-                <Field label="Pre-auth window (hours)" htmlFor="admin-create-pre-auth">
+                <Field
+                  label="Preauth window (hours)"
+                  htmlFor="admin-create-pre-auth"
+                  hint="How long before the drop visitors can verify their identity. Use 1 to 120 hours."
+                >
                   <input
                     id="admin-create-pre-auth"
                     type="number"
@@ -1107,7 +1125,7 @@ export default function AdminDashboard() {
                   />
                 </Field>
                 <div className="flex items-end">
-                  <label className="flex w-full cursor-pointer items-start gap-3 rounded-xl border border-line/50 bg-canvas-deep/30 p-4">
+                  <label className="flex w-full cursor-pointer items-start gap-3 rounded-xl border border-line-strong/40 bg-canvas-deep/30 p-4">
                     <input
                       type="checkbox"
                       checked={Boolean(createForm.auto_start)}
@@ -1117,9 +1135,9 @@ export default function AdminDashboard() {
                       className="mt-0.5 h-4 w-4 accent-accent"
                     />
                     <span>
-                      <span className="block text-sm font-semibold text-ink">Auto-start drop</span>
-                      <span className="mt-0.5 block text-xs text-subtle">
-                        Trigger Grand Shuffle at start time.
+                      <span className="block text-sm font-semibold text-ink">Auto start drop</span>
+                      <span className="mt-1 block text-sm leading-relaxed text-muted">
+                        Trigger the Grand Shuffle automatically at the start time.
                       </span>
                     </span>
                   </label>
@@ -1217,22 +1235,22 @@ export default function AdminDashboard() {
                   <InfoRow label="Account status">
                     {detail.status === "active" ? "Active" : "Suspended"}
                   </InfoRow>
-                  <InfoRow label="Redirect URL">{detail.redirect_url || "—"}</InfoRow>
-                  <InfoRow label="Allowed origins">{detail.allowed_origins || "—"}</InfoRow>
+                  <InfoRow label="Redirect URL">{detail.redirect_url || "Not set"}</InfoRow>
+                  <InfoRow label="Allowed origins">{detail.allowed_origins || "Not set"}</InfoRow>
                   <InfoRow label="Start time">{formatDateTime(detail.start_time)}</InfoRow>
-                  <InfoRow label="Auto-start">
+                  <InfoRow label="Auto start">
                     {isTruthyFlag(detail.auto_start) ? "Enabled" : "Disabled"}
                   </InfoRow>
                   <InfoRow label="Process rate">
                     {detail.process_rate} visitors / second
                   </InfoRow>
-                  <InfoRow label="Pre-auth window">{detail.pre_auth_window_hours} hours</InfoRow>
+                  <InfoRow label="Preauth window">{detail.pre_auth_window_hours} hours</InfoRow>
                   <InfoRow label="Event">
                     {detail.event_id || "default"}
                     {detail.event_ids?.length > 1 ? ` (${detail.event_ids.join(", ")})` : ""}
                   </InfoRow>
                   <InfoRow label="Key prefix">
-                    <code className="text-xs">{detail.key_prefix || "—"}</code>
+                    <code className="text-xs">{detail.key_prefix || "Not set"}</code>
                   </InfoRow>
                   <InfoRow label="Rotated at">
                     {detail.rotated_at ? formatDateTime(detail.rotated_at) : "Never"}
@@ -1240,7 +1258,7 @@ export default function AdminDashboard() {
                   <InfoRow label="Previous secret valid until">
                     {detail.previous_valid_until
                       ? formatDateTime(detail.previous_valid_until)
-                      : "—"}
+                      : "Not set"}
                   </InfoRow>
                   <InfoRow label="Created">{formatDateTime(detail.created_at)}</InfoRow>
                   <InfoRow label="Updated">{formatDateTime(detail.updated_at)}</InfoRow>
