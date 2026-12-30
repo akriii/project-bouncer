@@ -34,7 +34,7 @@ short-lived signed tokens (and the public `client_id`).
    import { startWaitingRoom } from "./bouncer-browser.js"; // copy from sdk/browser/
 
    startWaitingRoom({
-     waitingRoomUrl: "https://your-bouncer-frontend.example/",
+     waitingRoomUrl: "https://your-bouncer-frontend.example/waiting-room",
      clientId: CLIENT_ID,
      assertion,
      intentToken: intent, // omit unless Tier 3 is enabled

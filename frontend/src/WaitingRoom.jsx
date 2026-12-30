@@ -1,4 +1,5 @@
 import { useState, useEffect, useRef, useCallback } from "react";
+import { BouncerMark } from "./components/BouncerLogo";
 import { API_BASE } from "./utils/api";
 
 const WS_BASE = API_BASE.replace(/^http/, "ws");
@@ -10,7 +11,7 @@ const LANE_INFO = {
     tone: "text-[#a2d4b3]",
     dot: "bg-[#a2d4b3]",
     detail:
-      "Your pre-auth is verified. You'll move ahead of the standard queue when the drop opens.",
+      "Your preauthentication is verified. You'll move ahead of the standard queue when the drop opens.",
   },
   holding_pool: {
     kicker: "Holding pool",
@@ -34,25 +35,9 @@ function errorDetail(payload, status) {
   const detail = payload?.detail;
   if (typeof detail === "string" && detail) return detail;
   if (Array.isArray(detail)) {
-    return detail.map((item) => item?.msg || String(item)).join("; ");
+    return detail.map((item) => item?.msg || String(item)).join(". ");
   }
   return `Server returned ${status}`;
-}
-
-function BrandMark({ className = "h-5 w-5" }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      className={className}
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      aria-hidden="true"
-    >
-      <path d="M5 20V10a7 7 0 0 1 14 0v10" strokeLinecap="round" />
-      <path d="M9 20v-8a3 3 0 0 1 6 0v8" strokeLinecap="round" opacity="0.55" />
-    </svg>
-  );
 }
 
 export default function WaitingRoom() {
@@ -243,7 +228,7 @@ export default function WaitingRoom() {
             throw new Error(errorDetail(loginData, loginResponse.status));
           }
           if (!loginData.access_token) {
-            throw new Error("Bouncer login did not return a fast-pass token.");
+            throw new Error("Bouncer login did not return a fast pass token.");
           }
           preAuthToken = loginData.access_token;
         }
@@ -337,7 +322,7 @@ export default function WaitingRoom() {
 
       <header className="relative z-10 flex items-center justify-between px-6 py-6 sm:px-10 lg:px-14">
         <div className="flex items-center gap-2.5">
-          <BrandMark className="h-5 w-5 text-[#9dc3e6]" />
+          <BouncerMark className="h-5 w-5 text-[#9dc3e6]" />
           <span className="text-xl font-black tracking-tight text-white">Bouncer</span>
         </div>
         <span className="rounded-full border border-white/15 px-3 py-1 text-[10px] font-semibold uppercase tracking-[0.22em] text-white/55">

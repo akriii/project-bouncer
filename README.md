@@ -151,7 +151,7 @@ docker-compose up --build
 
 The stack initializes:
 * **Nginx Reverse Proxy:** `http://localhost:8000` (load balancing 3 backend instances)
-* **Frontend UI:** `http://localhost:5173`
+* **Frontend UI:** `http://localhost:5174`
 * **Redis Engine:** `localhost:6379`
 * **Postgres:** Supabase via `DATABASE_URL` in `backend/.env` (durable tenant registry; the `migrate` service applies Alembic migrations before the backend starts)
 
@@ -193,13 +193,13 @@ secret valid for 24 hours so in-flight intent tokens are not rejected mid-drop.
 ## 🎮 How to Test
 
 ### 1. Normal Queue Flow (Tier 1)
-1. Open your browser and navigate to `http://localhost:5173/`.
+1. Open your browser and navigate to `http://localhost:5174/waiting-room?client_id=<your_client_id>`. The public marketing site lives at `http://localhost:5174/`. Legacy `/?client_id=...` links still open the waiting room.
 2. You are assigned to the **Auth Queue** and given a live queue position.
 3. The queue counter decrements in real time as background workers drain the line.
 4. Upon reaching the front, you are granted a signed entry ticket and safely redirected to the verified return URL.
 
 ### 2. Fast Pass Priority Flow
-1. **Recommended (client-signed assertion):** your storefront backend signs a short-lived `pre_auth_assertion` with your tenant secret using the Python or Node SDK (`sdk/`). Redirect to the waiting room with `?client_id=...&pre_auth_assertion=<JWT>` (and `intent_token=<JWT>` for Tier 3) or use the browser SDK's `startWaitingRoom(...)`. The waiting room strips tokens from the URL and exchanges the assertion at `POST /login` for a tenant-bound fast-pass JWT.
+1. **Recommended (client-signed assertion):** your storefront backend signs a short-lived `pre_auth_assertion` with your tenant secret using the Python or Node SDK (`sdk/`). Redirect to the waiting room with `/waiting-room?client_id=...&pre_auth_assertion=<JWT>` (and `intent_token=<JWT>` for Tier 3) or use the browser SDK's `startWaitingRoom(...)`. The waiting room strips tokens from the URL and exchanges the assertion at `POST /login` for a tenant-bound fast-pass JWT.
 2. **Server-side exchange (optional):** call `POST /login` with `Authorization: Bearer <assertion>` plus `{"client_id":"org_flash_tix"}` and pass the returned `access_token` as `?pre_auth_token=<JWT>` (legacy `?token=` still works).
 3. **Optional Supabase path:** if Supabase Auth is configured, a Supabase access token is also accepted at `POST /login`.
 4. **Local demo:** call `POST /login` with `{"student_id":"test_user","password":"pwd","client_id":"org_flash_tix"}` (only works while `BOUNCER_DEMO_MODE=true`).
@@ -213,7 +213,7 @@ secret valid for 24 hours so in-flight intent tokens are not rejected mid-drop.
 ### 3. Tier 3 Holding Pool & Grand Shuffle
 1. Provision a client with Tier 1 + Tier 3 (see "Provision a Client" above) so it gets a tenant `secret_key`.
 2. Users join with an `X-Intent-Token` signed by the client's backend and enter the **Holding Pool (Pending Lottery)**.
-3. Open the **Admin Dashboard** at `http://localhost:5173/admin` and log in (`admin` / `secure_admin_password_2026`).
+3. Open the **Admin Dashboard** at `http://localhost:5174/admin` and log in (`admin` / `secure_admin_password_2026`).
 4. Enter the tenant `client_id` and `event_id` under the **Tier 3 Grand Shuffle** panel and click **Trigger Grand Shuffle** (or `POST /admin/clients/{client_id}/events/{event_id}/go-live`).
 5. All holding pool members are randomized and piped into the live queue with instant WebSocket broadcast notifications.
 

@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { BouncerMark } from "./BouncerLogo";
 import { cx } from "../utils/styles";
 
 const ICONS = {
@@ -19,6 +20,12 @@ const ICONS = {
     </>
   ),
   controls: <path d="M13 2 4 14h7l-1 8 9-12h-7l1-8z" />,
+  api: (
+    <>
+      <circle cx="8" cy="15" r="4" />
+      <path d="m11 12 8-8M15 8l2 2M18 5l2 2" />
+    </>
+  ),
   integration: (
     <>
       <circle cx="8" cy="15" r="4" />
@@ -53,22 +60,6 @@ function NavIcon({ name }) {
       aria-hidden="true"
     >
       {ICONS[name] || ICONS.overview}
-    </svg>
-  );
-}
-
-function BrandMark({ className = "h-5 w-5" }) {
-  return (
-    <svg
-      viewBox="0 0 24 24"
-      className={className}
-      fill="none"
-      stroke="currentColor"
-      strokeWidth="2"
-      aria-hidden="true"
-    >
-      <path d="M5 20V10a7 7 0 0 1 14 0v10" strokeLinecap="round" />
-      <path d="M9 20v-8a3 3 0 0 1 6 0v8" strokeLinecap="round" opacity="0.55" />
     </svg>
   );
 }
@@ -119,14 +110,14 @@ export function SidebarLayout({
 
       <aside
         className={cx(
-          "fixed inset-y-0 left-0 z-50 flex w-72 flex-col border-r border-line/40 bg-canvas-deep shadow-2xl shadow-black/40 transition-transform duration-200 lg:static lg:z-auto lg:shrink-0 lg:translate-x-0 lg:shadow-none",
+          "fixed inset-y-0 left-0 z-50 flex w-72 flex-col border-r border-line/40 bg-canvas-deep shadow-2xl shadow-black/40 transition-transform duration-200 lg:sticky lg:top-0 lg:bottom-auto lg:z-40 lg:h-screen lg:shrink-0 lg:translate-x-0 lg:shadow-none",
           mobileOpen ? "translate-x-0" : "-translate-x-full"
         )}
       >
         <div className="flex items-center justify-between gap-3 border-b border-line/35 px-5 py-5">
           <div className="flex items-center gap-2.5">
             <span className="flex h-9 w-9 items-center justify-center rounded-xl border border-accent/35 bg-accent/10 text-accent">
-              <BrandMark className="h-5 w-5" />
+              <BouncerMark className="h-5 w-5" />
             </span>
             <div>
               <p className="text-lg font-black leading-none tracking-tight text-ink">Bouncer</p>

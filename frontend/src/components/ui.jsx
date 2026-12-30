@@ -25,7 +25,9 @@ export function SectionHeader({ eyebrow, title, description, action }) {
           </p>
         ) : null}
         <h2 className="text-lg font-bold tracking-tight text-ink">{title}</h2>
-        {description ? <p className="mt-1 max-w-2xl text-sm text-muted">{description}</p> : null}
+        {description ? (
+          <p className="mt-1.5 max-w-3xl text-[15px] leading-relaxed text-muted">{description}</p>
+        ) : null}
       </div>
       {action}
     </div>
@@ -98,14 +100,18 @@ export function Field({ label, hint, error, htmlFor, children, className = "" })
       {label ? (
         <label
           htmlFor={htmlFor}
-          className="mb-1.5 block text-[11px] font-semibold uppercase tracking-[0.12em] text-muted"
+          className="mb-1.5 block text-xs font-semibold uppercase tracking-[0.12em] text-muted"
         >
           {label}
         </label>
       ) : null}
       {children}
-      {hint && !error ? <p className="mt-1.5 text-xs text-subtle">{hint}</p> : null}
-      {error ? <p className="mt-1.5 text-xs font-medium text-danger">{error}</p> : null}
+      {hint && !error ? (
+        <p className="mt-2 rounded-lg border border-line/50 bg-canvas-deep/40 px-3 py-2 text-sm leading-relaxed text-muted">
+          {hint}
+        </p>
+      ) : null}
+      {error ? <p className="mt-2 text-sm font-medium leading-relaxed text-danger">{error}</p> : null}
     </div>
   );
 }
@@ -180,12 +186,32 @@ export function Notice({ tone = "info", children, className = "" }) {
   return (
     <div
       className={cx(
-        "rounded-xl border px-4 py-3 text-sm",
+        "rounded-xl border px-4 py-3 text-sm leading-relaxed",
         tones[tone] || tones.info,
         className
       )}
       role={tone === "danger" ? "alert" : "status"}
     >
+      {children}
+    </div>
+  );
+}
+
+export function Callout({ title, tone = "info", className = "", children }) {
+  const tones = {
+    info: "border-info/45 bg-info/10",
+    accent: "border-accent/45 bg-accent/10",
+    neutral: "border-line-strong/55 bg-canvas-deep/40",
+  };
+  return (
+    <div
+      className={cx(
+        "rounded-xl border px-4 py-3.5 text-sm leading-relaxed text-muted",
+        tones[tone] || tones.info,
+        className
+      )}
+    >
+      {title ? <p className="mb-1.5 text-sm font-bold text-ink">{title}</p> : null}
       {children}
     </div>
   );
