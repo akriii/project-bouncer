@@ -1,4 +1,5 @@
 import sys
+import time
 import unittest
 from pathlib import Path
 
@@ -191,6 +192,7 @@ class TestAdminProvisioning(unittest.IsolatedAsyncioTestCase):
                 "client_id": "org_rotate",
                 "event_id": "default",
                 "jti": "grace-nonce",
+                "exp": int(time.time()) + 300,
             },
             old_secret,
             algorithm="HS256",

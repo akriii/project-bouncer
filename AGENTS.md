@@ -4,7 +4,7 @@
 - **Planning:** Always outline a step-by-step plan before making any file modifications.
 - **Verification:** Run tests and check compiler errors after every file edit. Do not mark tasks as complete until tests pass.
 - **Context Depth:** Read dependent files before altering function signatures.
-- **Current Progress:** `current-progress.md` is pre-loaded in context. Always update `current-progress.md` with completed work, architectural decisions, and next steps before finishing any task.
+- **Current Progress:** `current-progress.md` is a pointer stub. Progress docs live under `docs/progress/`: start with `docs/progress/README.md` and `docs/progress/current-focus.md`. Always update the active progress docs (especially `docs/progress/current-focus.md`) with completed work, architectural decisions, and next steps before finishing any task.
 
 # Project Bouncer: AI Context & Blueprint
 

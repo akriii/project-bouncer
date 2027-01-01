@@ -165,3 +165,85 @@ class TierUpdateRequest(BaseModel):
     @classmethod
     def validate_tiers(cls, value: list[str]) -> list[str]:
         return _validate_tiers(value)
+
+
+# ------------------------------------------------------------ Step 5 billing
+class BillingClientDetails(BaseModel):
+    organization_name: str = Field(min_length=2, max_length=120)
+    client_id: str = Field(pattern=CLIENT_ID_PATTERN, min_length=3, max_length=64)
+    contact_name: str = Field(default="", max_length=120)
+    phone: str = Field(default="", max_length=40)
+    website: str = Field(default="", max_length=255)
+    redirect_url: str = Field(default="", max_length=2048)
+    allowed_origins: str = Field(default="", max_length=4096)
+    start_time: Optional[str] = Field(default=None, max_length=64)
+    auto_start: bool = False
+    process_rate: float = Field(default=20.0, gt=0, le=10_000)
+    pre_auth_window_hours: int = Field(default=48, ge=1, le=120)
+
+    @field_validator("website")
+    @classmethod
+    def validate_website(cls, value: str) -> str:
+        if not value:
+            return value
+        from urllib.parse import urlparse
+
+        parsed = urlparse(value)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError("website must be an absolute http(s) URL")
+        return value
+
+    @field_validator("redirect_url")
+    @classmethod
+    def validate_redirect_url(cls, value: str) -> str:
+        if not value:
+            return value
+        from urllib.parse import urlparse
+
+        parsed = urlparse(value)
+        if parsed.scheme not in ("http", "https") or not parsed.netloc:
+            raise ValueError("redirect_url must be an absolute http(s) URL")
+        return value
+
+    @field_validator("allowed_origins")
+    @classmethod
+    def validate_allowed_origins(cls, value: str) -> str:
+        if not value:
+            return ""
+        from core.origins import normalize_allowed_origins
+
+        return normalize_allowed_origins(value)
+
+    @field_validator("start_time")
+    @classmethod
+    def validate_start_time(cls, value: Optional[str]) -> Optional[str]:
+        if value is None or value == "":
+            return value
+        from core.time_utils import parse_start_time
+
+        try:
+            parse_start_time(value)
+        except Exception as exc:
+            raise ValueError("start_time must be an ISO-8601 timestamp or unix timestamp") from exc
+        return value
+
+
+class BillingCheckoutRequest(BaseModel):
+    plan_id: str = Field(min_length=1, max_length=32)
+    details: BillingClientDetails
+
+
+class AdminPaymentApproveRequest(BaseModel):
+    notes: Optional[str] = Field(default=None, max_length=1000)
+
+
+class AdminPaymentRejectRequest(BaseModel):
+    reason: str = Field(min_length=2, max_length=1000)
+
+
+class AdminSubscriptionPlanRequest(BaseModel):
+    plan_id: str = Field(min_length=1, max_length=32)
+
+
+class AdminSubscriptionExtendRequest(BaseModel):
+    days: int = Field(default=30, ge=1, le=365)

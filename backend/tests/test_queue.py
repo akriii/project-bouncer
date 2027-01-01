@@ -1,5 +1,6 @@
 import unittest
 import sys
+import time
 from pathlib import Path
 from unittest.mock import AsyncMock, MagicMock
 import jwt
@@ -85,6 +86,7 @@ class TestQueue(unittest.IsolatedAsyncioTestCase):
         mock_redis.get = AsyncMock(return_value="false") # Event not live yet
         # First time JTI is fresh -> True. Second time -> False (already seen)
         mock_redis.set = AsyncMock(side_effect=[True, False])
+        mock_redis.eval = AsyncMock(return_value=1)
         mock_redis.sadd = AsyncMock()
         mock_redis.hset = AsyncMock()
         mock_redis.expire = AsyncMock()
@@ -97,7 +99,8 @@ class TestQueue(unittest.IsolatedAsyncioTestCase):
             "type": "pre_cart_intent",
             "client_id": "org_flash_tix",
             "event_id": "drop_123",
-            "jti": "unique-nonce-1"
+            "jti": "unique-nonce-1",
+            "exp": int(time.time()) + 300,
         }
         token = jwt.encode(payload, "tenant-intent-secret", algorithm="HS256")
 
@@ -199,19 +202,27 @@ class TestQueue(unittest.IsolatedAsyncioTestCase):
         )
         mock_redis.get = AsyncMock(return_value="false")
         mock_redis.set = AsyncMock(return_value=True)
+        mock_redis.eval = AsyncMock(return_value=1)
         mock_redis.sadd = AsyncMock()
         mock_redis.hset = AsyncMock()
         mock_redis.expire = AsyncMock()
         app.state.redis = mock_redis
         client = TestClient(app)
+        exp = int(time.time()) + 300
 
         invalid_payloads = [
             # Missing client_id claim: must not be accepted for any tenant.
-            {"type": "pre_cart_intent", "event_id": "drop_123", "jti": "nonce-a"},
+            {"type": "pre_cart_intent", "event_id": "drop_123", "jti": "nonce-a", "exp": exp},
             # Missing single-use nonce.
-            {"type": "pre_cart_intent", "client_id": "org_flash_tix", "event_id": "drop_123"},
+            {"type": "pre_cart_intent", "client_id": "org_flash_tix", "event_id": "drop_123", "exp": exp},
             # Wrong tenant.
-            {"type": "pre_cart_intent", "client_id": "other_client", "event_id": "drop_123", "jti": "nonce-b"},
+            {
+                "type": "pre_cart_intent",
+                "client_id": "other_client",
+                "event_id": "drop_123",
+                "jti": "nonce-b",
+                "exp": exp,
+            },
         ]
 
         for payload in invalid_payloads:
@@ -248,6 +259,7 @@ class TestQueue(unittest.IsolatedAsyncioTestCase):
                 "client_id": "org_flash_tix",
                 "event_id": "drop_123",
                 "jti": "forged-nonce",
+                "exp": int(time.time()) + 300,
             },
             SECRET_KEY,
             algorithm="HS256",

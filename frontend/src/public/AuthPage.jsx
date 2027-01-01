@@ -126,7 +126,7 @@ function AuthLeftPanel({ mode, plan }) {
               </div>
               <p className="mt-1.5 text-sm leading-relaxed text-muted">{plan.summary}</p>
               <p className="mt-3 text-xs font-semibold text-subtle">
-                {plan.price == null ? "Pricing coming soon" : `$${plan.price} per month`}
+                RM{plan.priceMyr} per month · ≈ USD {plan.usdEstimate} estimate
               </p>
             </div>
           </div>
@@ -245,7 +245,7 @@ export default function AuthPage({ mode = "signup" }) {
   if (loading) return <AuthLoading />;
 
   if (user) {
-    const continuation = continuationFor(accountState);
+    const continuation = continuationFor(accountState, user);
     return (
       <Section tone="light" className="py-14 sm:py-20">
         <div className="mx-auto max-w-xl rounded-3xl border border-paper-line bg-paper-raised p-7 text-center shadow-[0_22px_55px_rgba(20,33,49,0.08)] sm:p-9">
@@ -266,11 +266,13 @@ export default function AuthPage({ mode = "signup" }) {
             <p className="mt-4 inline-flex items-center gap-2 rounded-full border border-paper-line bg-paper px-3 py-1.5 text-xs font-semibold text-paper-muted">
               {PLAN_BY_ID[accountState.planId].name}
               <span className="text-paper-subtle">
-                {accountState.onboardingComplete
-                  ? "Ready"
-                  : accountState.paymentStatus === "paid"
-                    ? "Paid, awaiting onboarding"
-                    : "Payment pending"}
+                {user?.preview
+                  ? accountState.onboardingComplete
+                    ? "Ready"
+                    : accountState.paymentStatus === "paid"
+                      ? "Paid, awaiting onboarding"
+                      : "Payment pending"
+                  : "Continue setup in checkout"}
               </span>
             </p>
           ) : null}

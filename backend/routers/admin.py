@@ -21,6 +21,7 @@ from middleware.bot_protection import resolve_client_ip
 from middleware.rate_limit import enforce_login_rate_limit
 from repositories.base import TenantExistsError, TenantNotFoundError
 from services import sessions
+from services.billing_context import get_billing_service
 from services.connection_manager import manager
 from services.shuffle import execute_grand_shuffle
 from services.tenant_context import get_tenant_service
@@ -95,12 +96,28 @@ async def get_admin_metrics(request: Request, admin_data: dict = Depends(require
 
     local_active = len(manager.active_connections)
 
+    try:
+        billing_service = get_billing_service(request)
+        pending_payments = len(
+            await billing_service.repository.list_payments(status="pending_review", limit=500)
+        )
+        subscriptions = await billing_service.repository.list_subscriptions()
+        active_subscriptions = sum(
+            1 for sub in subscriptions if sub.get("status") in ("active", "grace")
+        )
+    except Exception as exc:
+        logger.warning("Failed to include billing metrics: %s", exc)
+        pending_payments = 0
+        active_subscriptions = 0
+
     return {
         "total_clients": len(client_ids),
         "suspended_clients": suspended_clients,
         "tier_counts": tier_counts,
         "active_live_drops": active_live_drops,
         "active_sessions": cluster_active if cluster_active > 0 else local_active,
+        "pending_payments": pending_payments,
+        "active_subscriptions": active_subscriptions,
     }
 
 

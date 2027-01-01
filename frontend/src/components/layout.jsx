@@ -45,6 +45,19 @@ const ICONS = {
       <path d="M12 8v8M8 12h8" />
     </>
   ),
+  subscription: (
+    <>
+      <path d="M4 7h16v10H4z" />
+      <path d="M4 10h16M8 14h4" />
+    </>
+  ),
+  payments: (
+    <>
+      <rect x="3" y="5" width="18" height="14" rx="2" />
+      <circle cx="12" cy="12" r="2.5" />
+      <path d="M7 9v.01M17 15v.01" />
+    </>
+  ),
 };
 
 function NavIcon({ name }) {

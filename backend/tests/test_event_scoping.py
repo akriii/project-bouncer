@@ -1,6 +1,7 @@
 """Step 1.7 regressions: tenant-scoped event namespacing."""
 
 import sys
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -163,6 +164,7 @@ class TestJoinEventScoping(unittest.IsolatedAsyncioTestCase):
         mock_redis.hgetall = AsyncMock(side_effect=hgetall)
         mock_redis.get = AsyncMock(return_value=None)
         mock_redis.set = AsyncMock(return_value=True)
+        mock_redis.eval = AsyncMock(return_value=1)
         mock_redis.sadd = AsyncMock()
         mock_redis.hset = AsyncMock()
         mock_redis.expire = AsyncMock()
@@ -187,6 +189,7 @@ class TestJoinEventScoping(unittest.IsolatedAsyncioTestCase):
                 "client_id": "org_t",
                 "event_id": "drop_b",
                 "jti": "foreign-1",
+                "exp": int(time.time()) + 300,
             },
             "tenant-secret",
             algorithm="HS256",
@@ -217,6 +220,7 @@ class TestJoinEventScoping(unittest.IsolatedAsyncioTestCase):
                 "client_id": "org_t",
                 "event_id": "drop_b",
                 "jti": "own-1",
+                "exp": int(time.time()) + 300,
             },
             "tenant-secret",
             algorithm="HS256",
@@ -228,7 +232,10 @@ class TestJoinEventScoping(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(res.status_code, 200)
         self.assertEqual(res.json()["event_id"], "drop_b")
-        app.state.redis.sadd.assert_awaited_with("lottery_pool:org_t:drop_b", res.json()["session_id"])
+        app.state.redis.eval.assert_awaited()
+        eval_args = app.state.redis.eval.await_args.args
+        self.assertEqual(eval_args[3], "lottery_pool:org_t:drop_b")
+        self.assertEqual(eval_args[5], res.json()["session_id"])
 
 
 if __name__ == "__main__":

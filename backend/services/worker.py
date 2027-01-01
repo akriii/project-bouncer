@@ -8,8 +8,8 @@ from core.client_config import is_suspended, process_rate
 from core.events import event_ids_from_config
 from core.tiers import has_tier, resolve_tiers
 from services import heartbeat
-from services.admission import admit_batch
-from services.tickets import TicketSigningError, publish_entry_ticket
+from services.admission import admit_batch, release_admitted
+from services.tickets import SessionNotFoundError, TicketSigningError, publish_entry_ticket
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -19,32 +19,79 @@ MAX_EVENTS_PER_CLIENT = 10
 
 async def _drain_lane(redis_client, tenant_service, client_id: str, event_id: str, lane: str, rate: float):
     """Admit up to this replica's share of the tenant's configured rate."""
+    window_key = keys.admission_window(client_id, event_id, lane)
+    queue_key = keys.queue(client_id, event_id, lane)
     admitted = await admit_batch(
         redis_client,
-        window_key=keys.admission_window(client_id, event_id, lane),
-        queue_key=keys.queue(client_id, event_id, lane),
+        window_key=window_key,
+        queue_key=queue_key,
         process_rate=rate,
     )
     if not admitted:
         return 0
 
     delivered = []
-    for session_id in admitted:
+    gone = []
+    undelivered = []
+    for index, session_id in enumerate(admitted):
         try:
             await publish_entry_ticket(redis_client, session_id, tenant_service)
-        except TicketSigningError as exc:
-            # Do not lose the shopper: put them back at the head of their lane.
-            logger.error(
-                "Ticket signing failed for %s in %s/%s/%s; requeueing: %s",
+        except SessionNotFoundError as exc:
+            # The visitor's session expired or vanished. Dropping the dead
+            # entry must not block the rest of this admitted batch.
+            logger.info(
+                "Skipping expired session %s in %s/%s/%s: %s",
                 session_id,
                 client_id,
                 event_id,
                 lane,
                 exc,
             )
-            await redis_client.lpush(keys.queue(client_id, event_id, lane), session_id)
+            gone.append(session_id)
+            continue
+        except TicketSigningError as exc:
+            logger.error(
+                "Ticket signing failed for %s in %s/%s/%s; requeueing batch: %s",
+                session_id,
+                client_id,
+                event_id,
+                lane,
+                exc,
+            )
+            undelivered = admitted[index:]
+            break
+        except Exception as exc:
+            logger.error(
+                "Unexpected ticket delivery failure for %s in %s/%s/%s; requeueing batch: %s",
+                session_id,
+                client_id,
+                event_id,
+                lane,
+                exc,
+            )
+            undelivered = admitted[index:]
             break
         delivered.append(session_id)
+
+    if undelivered:
+        # Restore the failed shopper and every shopper behind them in original
+        # order at the head of the lane. LPUSH inserts left-to-right, so pass
+        # the reversed list to end up with [first, second, ...].
+        try:
+            await redis_client.lpush(queue_key, *reversed(undelivered))
+        except Exception as exc:
+            logger.error(
+                "Failed to requeue %s undelivered sessions in %s/%s/%s: %s",
+                len(undelivered),
+                client_id,
+                event_id,
+                lane,
+                exc,
+            )
+        await release_admitted(redis_client, window_key, undelivered)
+
+    if gone:
+        await release_admitted(redis_client, window_key, gone)
 
     if delivered:
         await redis_client.incr(keys.metric(client_id, event_id, "admitted_users"), len(delivered))

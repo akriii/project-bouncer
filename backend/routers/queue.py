@@ -1,4 +1,6 @@
 import logging
+import math
+import time
 import uuid
 from typing import Optional
 from urllib.parse import urlparse
@@ -7,13 +9,15 @@ from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 import jwt
 
 from core import redis_keys as keys
-from core.client_config import is_live_value, is_suspended, tenant_secret, tenant_secret_candidates
+from core.client_config import is_suspended, tenant_secret, tenant_secret_candidates
 from core.events import resolve_event_id
 from core.jwt_keys import decode_fast_pass
 from core.origins import normalize_origin, url_origin
 from core.tiers import has_tier, resolve_tiers
 from core.schemas import JoinRequest
 from middleware.bot_protection import BotProtection
+from services.holding_pool import join_holding_pool
+from services.sessions import SESSION_TTL_SECONDS
 from services.tenant_context import get_tenant_service
 from services.tickets import publish_entry_ticket
 
@@ -22,7 +26,9 @@ logger = logging.getLogger("uvicorn.error")
 router = APIRouter()
 security = HTTPBearer(auto_error=False)
 
-SESSION_TTL_SECONDS = 3600
+# Tier 3 intent tokens are short-lived handoff proof. Any token that asks for
+# more than 15 minutes from now is rejected so the single-use jti TTL is bounded.
+INTENT_TOKEN_MAX_TTL_SECONDS = 900
 
 
 def is_safe_return_url(return_url: str, allowed_origins_str: Optional[str]) -> bool:
@@ -127,10 +133,20 @@ async def join_queue(
         intent_payload = None
         for secret in intent_secrets:
             try:
-                intent_payload = jwt.decode(x_intent_token, secret, algorithms=["HS256"])
+                intent_payload = jwt.decode(
+                    x_intent_token,
+                    secret,
+                    algorithms=["HS256"],
+                    options={"require": ["exp"]},
+                )
                 break
             except jwt.ExpiredSignatureError:
                 raise HTTPException(status_code=401, detail="Intent Token expired.")
+            except jwt.MissingRequiredClaimError:
+                raise HTTPException(
+                    status_code=401,
+                    detail="Intent Token is missing an expiry (exp).",
+                )
             except jwt.PyJWTError:
                 continue
 
@@ -139,6 +155,23 @@ async def join_queue(
 
         if intent_payload.get("type") != "pre_cart_intent":
             raise HTTPException(status_code=403, detail="Invalid token type.")
+
+        # Bound the requested lifetime from server time. This both rejects
+        # multi-day tokens and bounds how long the single-use jti must live.
+        exp = intent_payload.get("exp")
+        if isinstance(exp, bool) or not isinstance(exp, (int, float)):
+            raise HTTPException(status_code=401, detail="Intent Token has an invalid expiry (exp).")
+        remaining_ttl = exp - time.time()
+        if remaining_ttl <= 0:
+            raise HTTPException(status_code=401, detail="Intent Token expired.")
+        if remaining_ttl > INTENT_TOKEN_MAX_TTL_SECONDS:
+            raise HTTPException(
+                status_code=401,
+                detail=(
+                    "Intent Token expiry exceeds the maximum allowed lifetime "
+                    f"of {INTENT_TOKEN_MAX_TTL_SECONDS} seconds."
+                ),
+            )
 
         # The store's own authenticated user reference travels with the intent.
         user_id = intent_payload.get("sub") or intent_payload.get("user_id")
@@ -149,11 +182,13 @@ async def join_queue(
             raise HTTPException(status_code=403, detail="Intent Token does not match client_id.")
 
         # Single-use Nonce (jti) check to prevent replay attacks. jti is
-        # required so replay defense cannot be skipped by omitting it.
+        # required so replay defense cannot be skipped by omitting it. The
+        # nonce only needs to live until the token itself expires.
         jti = intent_payload.get("jti")
         if not jti:
             raise HTTPException(status_code=403, detail="Intent Token is missing a nonce (jti).")
-        is_fresh = await redis.set(keys.intent_jti(jti), "1", ex=3600, nx=True)
+        jti_ttl = max(min(math.ceil(remaining_ttl), INTENT_TOKEN_MAX_TTL_SECONDS), 1)
+        is_fresh = await redis.set(keys.intent_jti(jti), "1", ex=jti_ttl, nx=True)
         if not is_fresh:
             raise HTTPException(status_code=403, detail="Intent Token has already been used.")
 
@@ -178,19 +213,18 @@ async def join_queue(
         session_fields["user_id"] = user_id
 
     # 6. LOTTERY vs LIVE QUEUE for Tier 3 shoppers who arrived before Go-Live.
+    # The live check, pool membership and session hash are one atomic Lua call
+    # so Go-Live can never snapshot/delete the pool between separate commands.
     if has_tier(tiers, "tier3_lottery"):
-        is_live = is_live_value(await redis.get(keys.event_active(client_id, event_id)))
-
-        if not is_live:
-            lane = "holding_pool"
-            await redis.sadd(keys.lottery_pool(client_id, event_id), session_id)
-
-            await redis.hset(
-                keys.session(session_id),
-                mapping={**session_fields, "lane": lane},
-            )
-            await redis.expire(keys.session(session_id), SESSION_TTL_SECONDS)
-
+        held = await join_holding_pool(
+            redis,
+            client_id=client_id,
+            event_id=event_id,
+            session_id=session_id,
+            fields={**session_fields, "lane": "holding_pool"},
+            ttl=SESSION_TTL_SECONDS,
+        )
+        if held:
             return {
                 "session_id": session_id,
                 "lane": "holding_pool",

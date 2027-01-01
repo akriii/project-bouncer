@@ -9,6 +9,7 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 
 export const DEFAULT_TTL_SECONDS = 300;
+export const INTENT_MAX_TTL_SECONDS = 900;
 export const PRE_AUTH_TYPE = "pre_auth_assertion";
 export const PRE_AUTH_AUDIENCE = "bouncer:pre-auth";
 export const INTENT_TYPE = "pre_cart_intent";
@@ -117,6 +118,11 @@ export function signIntentToken(
   requireText(clientId, "clientId");
   requireText(subject, "subject");
   if (!(ttlSeconds > 0)) throw new RangeError("ttlSeconds must be positive");
+  if (ttlSeconds > INTENT_MAX_TTL_SECONDS) {
+    throw new RangeError(
+      `ttlSeconds must not exceed ${INTENT_MAX_TTL_SECONDS} seconds`
+    );
+  }
   const issuedAt = Math.floor(now ?? Date.now() / 1000);
   const payload = {
     type: INTENT_TYPE,

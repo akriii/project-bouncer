@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { BouncerMark } from "../components/BouncerLogo";
 import { CopyButton } from "../components/ui";
 import {
@@ -14,9 +14,11 @@ import {
   publicInputClass,
   publicTextareaClass,
 } from "../components/publicUi";
+import { apiRequest } from "../utils/api";
+import { formatDateTime } from "../utils/format";
 import { useAccountState } from "../utils/saasState";
-import { usePublicAuth } from "../utils/publicAuth";
-import { Link, navigate } from "../utils/router";
+import { getSupabaseAccessToken, usePublicAuth } from "../utils/publicAuth";
+import { Link, navigate, useLocation } from "../utils/router";
 import {
   normalizeAllowedOrigins,
   validateAllowedOrigins,
@@ -204,8 +206,7 @@ function StepHeader({ title, description }) {
   );
 }
 
-export default function OnboardingPage() {
-  const { user, loading } = usePublicAuth();
+function PreviewOnboarding({ user }) {
   const state = useAccountState(user);
   const [step, setStep] = useState(0);
   const [form, setForm] = useState(EMPTY_FORM);
@@ -220,17 +221,6 @@ export default function OnboardingPage() {
     if (step === 0) return;
     window.scrollTo({ top: 0, behavior: "smooth" });
   }, [step]);
-
-  if (loading) {
-    return (
-      <Section tone="light" className="py-20">
-        <div className="mx-auto flex max-w-md flex-col items-center text-center">
-          <Spinner className="h-7 w-7 text-brand" />
-          <p className="mt-4 text-sm font-semibold text-paper-muted">Checking your account</p>
-        </div>
-      </Section>
-    );
-  }
 
   if (!user) {
     return (
@@ -728,7 +718,7 @@ export default function OnboardingPage() {
                       <p className="mt-2 text-lg font-black text-paper-ink">{plan.name}</p>
                       <p className="mt-1 text-sm leading-relaxed text-paper-muted">{plan.summary}</p>
                       <p className="mt-2 text-xs font-semibold text-paper-muted">
-                        {plan.price == null ? "Pricing coming soon" : `$${plan.price} per month`}
+                        RM{plan.priceMyr} per month · ≈ USD {plan.usdEstimate} estimate
                       </p>
                     </div>
 
@@ -799,7 +789,7 @@ export default function OnboardingPage() {
             <p className="mt-0.5 text-xs font-semibold text-brand">{plan.tier}</p>
             <p className="mt-1.5 text-sm leading-relaxed text-paper-muted">{plan.summary}</p>
             <p className="mt-3 text-xs font-semibold text-paper-muted">
-              {plan.price == null ? "Pricing coming soon" : `$${plan.price} per month`}
+              RM{plan.priceMyr} per month · ≈ USD {plan.usdEstimate} estimate
             </p>
             <Link
               href={`/pricing?plan=${encodeURIComponent(plan.id)}`}
@@ -828,4 +818,424 @@ export default function OnboardingPage() {
       </div>
     </Section>
   );
+}
+
+function RealOnboarding({ user }) {
+  const location = useLocation();
+  const subscriptionFromUrl = new URLSearchParams(location.search).get("subscription") || "";
+  const [accessToken, setAccessToken] = useState("");
+  const [data, setData] = useState(null);
+  const [loading, setLoading] = useState(true);
+  const [loadError, setLoadError] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [actionError, setActionError] = useState("");
+  const [created, setCreated] = useState(null);
+
+  useEffect(() => {
+    let active = true;
+    getSupabaseAccessToken().then((token) => {
+      if (!active) return;
+      setAccessToken(token || "");
+      if (!token) {
+        setLoading(false);
+        setLoadError("Your account session could not be confirmed. Sign in again to continue.");
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [user?.id]);
+
+  const loadSubscription = useCallback(async () => {
+    if (!accessToken) return;
+    try {
+      const query = subscriptionFromUrl
+        ? `?subscription=${encodeURIComponent(subscriptionFromUrl)}`
+        : "";
+      const result = await apiRequest(`/billing/subscription${query}`, {
+        token: accessToken,
+      });
+      setData(result);
+    } catch (error) {
+      setLoadError(error.message || "Could not load your subscription.");
+    } finally {
+      setLoading(false);
+    }
+  }, [accessToken, subscriptionFromUrl]);
+
+  useEffect(() => {
+    if (!accessToken) return;
+    // Fetching subscription after the account token resolves is the external sync this effect owns.
+    // oxlint-disable-next-line react/set-state-in-effect
+    loadSubscription();
+  }, [accessToken, loadSubscription]);
+
+  const handleCreateWorkspace = async () => {
+    if (!data?.subscription) return;
+    setBusy(true);
+    setActionError("");
+    try {
+      const result = await apiRequest(
+        `/billing/subscription/${encodeURIComponent(data.subscription.subscription_id)}/create-workspace`,
+        { method: "POST", token: accessToken }
+      );
+      setCreated(result);
+    } catch (error) {
+      setActionError(error.message || "Could not create your workspace. Try again.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  if (loading) {
+    return (
+      <Section tone="light" className="py-20">
+        <div className="mx-auto flex max-w-md flex-col items-center text-center">
+          <Spinner className="h-7 w-7 text-brand" />
+          <p className="mt-4 text-sm font-semibold text-paper-muted">Checking your subscription</p>
+        </div>
+      </Section>
+    );
+  }
+
+  if (loadError) {
+    return (
+      <OnboardingGate
+        eyebrow="Onboarding"
+        title="Could not load your subscription."
+        description={loadError}
+      >
+        <ActionButton
+          variant="primaryLight"
+          size="lg"
+          onClick={() => {
+            setLoadError("");
+            setLoading(true);
+            loadSubscription();
+          }}
+        >
+          Try again
+        </ActionButton>
+        <LinkButton href="/checkout" variant="secondaryLight" size="lg">
+          Go to checkout
+        </LinkButton>
+      </OnboardingGate>
+    );
+  }
+
+  if (created?.client_id && created?.secret_key) {
+    return (
+      <Section tone="light" className="py-12 sm:py-16">
+        <div className="mx-auto max-w-3xl">
+          <div className="rounded-3xl border border-paper-line bg-paper-raised p-6 shadow-[0_22px_55px_rgba(20,33,49,0.08)] sm:p-8">
+            <div className="flex flex-col gap-4 sm:flex-row sm:items-start">
+              <span className="flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-brand-soft text-brand">
+                <BouncerMark className="h-6 w-6" />
+              </span>
+              <div>
+                <Eyebrow>Workspace created</Eyebrow>
+                <h1 className="mt-2 text-3xl font-black tracking-[-0.035em] text-paper-ink">
+                  Save your client credentials.
+                </h1>
+                <p className="mt-2 text-sm leading-relaxed text-paper-muted">
+                  These keys connect your store to Bouncer. Copy them now. The secret key is shown
+                  only once, on this screen.
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-6 space-y-4">
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-[0.18em] text-paper-subtle">
+                  Client ID
+                </p>
+                <div className="mt-1.5 flex items-start gap-2 rounded-2xl border border-paper-line bg-paper p-4">
+                  <code className="min-w-0 flex-1 break-all font-mono text-sm text-paper-ink">
+                    {created.client_id}
+                  </code>
+                  <CopyButton value={created.client_id} label="Copy ID" />
+                </div>
+              </div>
+              <div>
+                <p className="text-[11px] font-bold uppercase tracking-[0.18em] text-paper-subtle">
+                  Secret key
+                </p>
+                <div className="mt-1.5 flex items-start gap-2 rounded-2xl border border-amber-300 bg-amber-50 p-4">
+                  <code className="min-w-0 flex-1 break-all font-mono text-sm font-semibold text-amber-950">
+                    {created.secret_key}
+                  </code>
+                  <CopyButton value={created.secret_key} label="Copy secret" />
+                </div>
+                <p className="mt-2 text-sm leading-relaxed text-amber-800">
+                  Store this secret on your backend only. Never place it in browser code.
+                </p>
+              </div>
+            </div>
+
+            <div className="mt-5 rounded-2xl border border-paper-line bg-paper px-4 py-3 text-sm text-paper-muted">
+              Subscription: <strong className="text-paper-ink">Active</strong>
+              {created.subscription?.current_period_end
+                ? ` · Renews ${formatDateTime(created.subscription.current_period_end)}`
+                : ""}
+            </div>
+
+            <div className="mt-7 flex flex-col gap-3 sm:flex-row">
+              <LinkButton href="/dashboard" variant="primaryLight" size="lg">
+                Open dashboard <ArrowIcon className="h-4 w-4" />
+              </LinkButton>
+              <LinkButton href="/docs" variant="secondaryLight" size="lg">
+                Read quick start
+              </LinkButton>
+            </div>
+            <p className="mt-3 text-xs leading-relaxed text-paper-subtle">
+              After you leave this screen, the secret is not shown again. Copy it somewhere safe
+              now.
+            </p>
+          </div>
+        </div>
+      </Section>
+    );
+  }
+
+  const subscription = data?.subscription || null;
+
+  if (!subscription) {
+    return (
+      <OnboardingGate
+        eyebrow="Onboarding locked"
+        title="Choose a plan and complete checkout first."
+        description="Onboarding unlocks after your manual payment proof is approved by an admin."
+      >
+        <LinkButton href="/pricing" variant="primaryLight" size="lg">
+          View plans <ArrowIcon className="h-4 w-4" />
+        </LinkButton>
+        <LinkButton href="/checkout" variant="secondaryLight" size="lg">
+          Go to checkout
+        </LinkButton>
+      </OnboardingGate>
+    );
+  }
+
+  const status = subscription.status;
+  const plan = subscription.plan || PLAN_BY_ID[subscription.plan_id] || null;
+  const planName = plan?.name || subscription.plan_id;
+  const checkoutHref = `/checkout?subscription=${encodeURIComponent(subscription.subscription_id)}`;
+  const details = subscription.details || {};
+
+  if (subscription.workspace_ready) {
+    return (
+      <OnboardingGate
+        eyebrow="Workspace already created"
+        title="Your workspace is ready."
+        description={`The workspace for ${details.client_id || subscription.client_id || subscription.account_email} already exists. The secret key was shown once at creation. Sign in to the client dashboard with your client ID and secret key.`}
+      >
+        <LinkButton href="/dashboard" variant="primaryLight" size="lg">
+          Open dashboard <ArrowIcon className="h-4 w-4" />
+        </LinkButton>
+        <LinkButton href="/docs" variant="secondaryLight" size="lg">
+          Read quick start
+        </LinkButton>
+      </OnboardingGate>
+    );
+  }
+
+  if (status !== "approved") {
+    const lockedCopy =
+      status === "pending_review"
+        ? "Your payment proof is waiting for admin review. Onboarding unlocks after approval."
+        : status === "rejected"
+          ? "Your last payment proof was rejected. Upload a new proof in checkout, then wait for approval."
+          : "Complete the client details form and upload your payment proof in checkout. Onboarding unlocks after payment approval.";
+    return (
+      <OnboardingGate
+        eyebrow="Onboarding locked"
+        title={
+          status === "pending_review"
+            ? "Payment proof is under review."
+            : status === "rejected"
+              ? "Payment proof was rejected."
+              : "Payment is not approved yet."
+        }
+        description={lockedCopy}
+      >
+        <LinkButton href={checkoutHref} variant="primaryLight" size="lg">
+          Go to checkout <ArrowIcon className="h-4 w-4" />
+        </LinkButton>
+        <LinkButton href="/pricing" variant="secondaryLight" size="lg">
+          Change plan
+        </LinkButton>
+      </OnboardingGate>
+    );
+  }
+
+  return (
+    <Section tone="light" className="py-12 sm:py-16">
+      <div className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_300px] lg:items-start">
+        <div>
+          <div className="max-w-2xl">
+            <Eyebrow>Onboarding</Eyebrow>
+            <h1 className="mt-3 text-3xl font-black tracking-[-0.035em] text-paper-ink sm:text-4xl">
+              Review your details and create your workspace.
+            </h1>
+            <p className="mt-4 text-base leading-relaxed text-paper-muted">
+              Your payment is approved. Check the details below, then click Create workspace. Your
+              client ID and secret key appear only after that click.
+            </p>
+          </div>
+
+          <div className="mt-8 rounded-3xl border border-paper-line bg-paper-raised p-5 shadow-[0_22px_55px_rgba(20,33,49,0.08)] sm:p-8">
+            <div className="rounded-2xl border border-brand/25 bg-brand-soft p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-brand">
+                  Approved plan
+                </p>
+                <span className="rounded-full border border-brand/25 bg-paper-raised px-2.5 py-0.5 text-[10px] font-bold uppercase tracking-[0.14em] text-brand">
+                  {plan?.tier || "Bouncer plan"}
+                </span>
+              </div>
+              <p className="mt-2 text-lg font-black text-paper-ink">{planName}</p>
+              <p className="mt-1 text-sm leading-relaxed text-paper-muted">
+                RM{subscription.amount_myr} per month · ≈ USD {subscription.amount_usd_estimate}{" "}
+                estimate
+              </p>
+              <p className="mt-1 text-xs text-paper-subtle">
+                Account: {subscription.account_email || user.email}
+              </p>
+            </div>
+
+            <div className="mt-5 space-y-3">
+              <ReviewBlock title="Organization and contact">
+                <ReviewRow label="Organization" value={details.organization_name} />
+                <ReviewRow label="Client ID" value={details.client_id} />
+                <ReviewRow label="Contact name" value={details.contact_name} />
+                <ReviewRow label="Phone" value={details.phone} />
+                <ReviewRow label="Website" value={details.website} />
+              </ReviewBlock>
+              <ReviewBlock title="Drop and integration">
+                <ReviewRow label="Checkout redirect" value={details.redirect_url} />
+                <ReviewRow label="Allowed origins" value={details.allowed_origins} />
+                <ReviewRow
+                  label="Start time"
+                  value={details.start_time ? formatDateTime(details.start_time) : "Manual Go Live"}
+                />
+                <ReviewRow
+                  label="Release rate"
+                  value={`${details.process_rate ?? 20} visitors / second`}
+                />
+                <ReviewRow
+                  label="Preauth window"
+                  value={`${details.pre_auth_window_hours ?? 48} hours`}
+                />
+              </ReviewBlock>
+            </div>
+
+            <div className="mt-5 flex flex-wrap gap-3">
+              <LinkButton href={checkoutHref} variant="secondaryLight" size="sm">
+                Edit details in checkout
+              </LinkButton>
+            </div>
+
+            {actionError ? (
+              <PublicNotice tone="error" className="mt-5">
+                {actionError}
+              </PublicNotice>
+            ) : null}
+
+            <PublicNotice tone="warning" title="The secret is shown once" className="mt-5">
+              Clicking Create workspace provisions your tenant immediately and returns the secret
+              key one time. Copy it before leaving the next screen.
+            </PublicNotice>
+
+            <div className="mt-6">
+              <ActionButton
+                variant="primaryLight"
+                size="lg"
+                loading={busy}
+                disabled={busy}
+                onClick={handleCreateWorkspace}
+              >
+                Create workspace <ArrowIcon className="h-4 w-4" />
+              </ActionButton>
+            </div>
+          </div>
+        </div>
+
+        <aside className="space-y-4 lg:sticky lg:top-28">
+          <div className="rounded-2xl border border-paper-line bg-paper-raised p-5 shadow-[0_14px_35px_rgba(20,33,49,0.05)]">
+            <p className="text-[10px] font-bold uppercase tracking-[0.18em] text-paper-subtle">
+              Approved plan
+            </p>
+            <p className="mt-1.5 text-lg font-black text-paper-ink">{planName}</p>
+            <p className="mt-0.5 text-xs font-semibold text-brand">{plan?.tier || "Bouncer"}</p>
+            <p className="mt-1.5 text-sm leading-relaxed text-paper-muted">
+              RM{subscription.amount_myr} per month · ≈ USD {subscription.amount_usd_estimate}{" "}
+              estimate
+            </p>
+            <p className="mt-3 text-xs leading-relaxed text-paper-subtle">
+              Billing is monthly in MYR. After approval, the workspace is active for 30 days, with a
+              3 day grace period before suspension.
+            </p>
+            <Link
+              href={checkoutHref}
+              className="mt-4 inline-flex items-center gap-2 text-sm font-bold text-brand transition hover:text-brand-strong"
+            >
+              Review checkout <ArrowIcon className="h-4 w-4" />
+            </Link>
+          </div>
+
+          <div className="rounded-2xl border border-paper-line bg-paper-raised p-5">
+            <p className="text-sm font-bold text-paper-ink">What happens next</p>
+            <ul className="mt-3 space-y-2 text-sm leading-relaxed text-paper-muted">
+              <li>Bouncer creates your tenant and default drop.</li>
+              <li>Your approved plan tiers are attached automatically.</li>
+              <li>Your secret key is shown only once.</li>
+              <li>Sign in to the dashboard with your client ID and secret.</li>
+            </ul>
+          </div>
+        </aside>
+      </div>
+    </Section>
+  );
+}
+
+export default function OnboardingPage() {
+  const { user, loading, configured } = usePublicAuth();
+
+  if (loading) {
+    return (
+      <Section tone="light" className="py-20">
+        <div className="mx-auto flex max-w-md flex-col items-center text-center">
+          <Spinner className="h-7 w-7 text-brand" />
+          <p className="mt-4 text-sm font-semibold text-paper-muted">Checking your account</p>
+        </div>
+      </Section>
+    );
+  }
+
+  if (!user) {
+    return (
+      <OnboardingGate
+        eyebrow="Onboarding"
+        title="Sign in to start onboarding."
+        description={
+          configured
+            ? "Onboarding is tied to your Bouncer account. Sign in with Google or an email magic link to continue."
+            : "You are in local preview mode. Sign in with the preview account options to test the onboarding screens."
+        }
+      >
+        <LinkButton href="/login?next=%2Fonboarding" variant="primaryLight" size="lg">
+          Log in <ArrowIcon className="h-4 w-4" />
+        </LinkButton>
+        <LinkButton href="/signup?next=%2Fonboarding" variant="secondaryLight" size="lg">
+          Create an account
+        </LinkButton>
+      </OnboardingGate>
+    );
+  }
+
+  if (!configured || user.preview) {
+    return <PreviewOnboarding user={user} />;
+  }
+
+  return <RealOnboarding user={user} />;
 }

@@ -1,5 +1,6 @@
-import { useCallback, useState } from "react";
-import { apiRequest } from "./utils/api";
+import { useCallback, useEffect, useState } from "react";
+import { apiFetchBlob, apiRequest } from "./utils/api";
+import { PLANS, PLAN_BY_ID } from "./public/content";
 import {
   datetimeLocalToIso,
   formatDateTime,
@@ -34,12 +35,19 @@ import {
   Toast,
 } from "./components/ui";
 
-const SECTION_IDS = ["overview", "clients", "provision"];
+const SECTION_IDS = ["overview", "payments", "subscriptions", "clients", "provision"];
 
 const NAV_GROUPS = [
   {
     label: "Monitor",
     items: [{ id: "overview", label: "Overview", icon: "overview" }],
+  },
+  {
+    label: "Billing",
+    items: [
+      { id: "payments", label: "Payments", icon: "payments" },
+      { id: "subscriptions", label: "Subscriptions", icon: "subscription" },
+    ],
   },
   {
     label: "Manage",
@@ -56,6 +64,14 @@ const SECTION_META = {
     title: "Platform overview",
     description: "High level platform health and subscription distribution across all clients.",
   },
+  payments: {
+    title: "Payments",
+    description: "Review manual DuitNow QR and bank transfer proofs, then approve or reject them.",
+  },
+  subscriptions: {
+    title: "Subscriptions",
+    description: "Inspect plan periods, change plans, and apply manual extensions.",
+  },
   clients: {
     title: "Clients",
     description:
@@ -66,6 +82,38 @@ const SECTION_META = {
     description: "Create a new tenant with tiers, a signing secret, and its default drop.",
   },
 };
+
+const PAYMENT_STATUS_OPTIONS = [
+  { value: "all", label: "All statuses" },
+  { value: "pending_review", label: "Pending review" },
+  { value: "approved", label: "Approved" },
+  { value: "rejected", label: "Rejected" },
+];
+
+const SUBSCRIPTION_STATUS_OPTIONS = [
+  "all",
+  "pending_payment",
+  "pending_review",
+  "approved",
+  "active",
+  "grace",
+  "suspended",
+  "rejected",
+];
+
+const SUBSCRIPTION_TONES = {
+  active: "live",
+  grace: "accent",
+  suspended: "danger",
+  pending_payment: "info",
+  pending_review: "info",
+  approved: "accent",
+  rejected: "danger",
+};
+
+function formatStatusLabel(status) {
+  return String(status || "").replaceAll("_", " ");
+}
 
 const TIER_OPTIONS = [
   {
@@ -148,6 +196,26 @@ export default function AdminDashboard() {
   const [confirmBusy, setConfirmBusy] = useState(false);
   const [secretModal, setSecretModal] = useState(null);
 
+  const [payments, setPayments] = useState([]);
+  const [paymentCounts, setPaymentCounts] = useState(null);
+  const [paymentFilter, setPaymentFilter] = useState("pending_review");
+  const [subscriptions, setSubscriptions] = useState([]);
+  const [subscriptionFilter, setSubscriptionFilter] = useState("all");
+  const [billingError, setBillingError] = useState("");
+  const [billingBusy, setBillingBusy] = useState("");
+
+  const [paymentModal, setPaymentModal] = useState(null);
+  const [proofState, setProofState] = useState({ url: "", loading: false, error: "" });
+  const [approveNotes, setApproveNotes] = useState("");
+  const [rejectReason, setRejectReason] = useState("");
+
+  const [subscriptionModalId, setSubscriptionModalId] = useState("");
+  const [subscriptionDetail, setSubscriptionDetail] = useState(null);
+  const [subscriptionDetailError, setSubscriptionDetailError] = useState("");
+  const [subscriptionDetailLoading, setSubscriptionDetailLoading] = useState(false);
+  const [planDraft, setPlanDraft] = useState("");
+  const [extendDays, setExtendDays] = useState("30");
+
   const notify = useCallback((message, tone = "accent") => {
     setToast({ message, tone });
   }, []);
@@ -179,6 +247,20 @@ export default function AdminDashboard() {
     setAudit([]);
     setConfirm(null);
     setSecretModal(null);
+    setPayments([]);
+    setPaymentCounts(null);
+    setPaymentFilter("pending_review");
+    setSubscriptions([]);
+    setSubscriptionFilter("all");
+    setBillingError("");
+    setBillingBusy("");
+    setPaymentModal(null);
+    setProofState({ url: "", loading: false, error: "" });
+    setApproveNotes("");
+    setRejectReason("");
+    setSubscriptionModalId("");
+    setSubscriptionDetail(null);
+    setSubscriptionDetailError("");
     setLoading(false);
     setLoginError(message);
   }, []);
@@ -212,7 +294,30 @@ export default function AdminDashboard() {
     }
   }, [token, handleAuthFailure]);
 
+  const loadBilling = useCallback(async () => {
+    if (!token) return;
+    try {
+      const [paymentsData, subscriptionsData] = await Promise.all([
+        apiRequest("/admin/payments", { token }),
+        apiRequest("/admin/subscriptions", { token }),
+      ]);
+      setPayments(paymentsData.payments || []);
+      setPaymentCounts(paymentsData.counts || null);
+      setSubscriptions(subscriptionsData.subscriptions || []);
+      setBillingError("");
+    } catch (error) {
+      if (!handleAuthFailure(error)) setBillingError(error.message);
+    }
+  }, [token, handleAuthFailure]);
+
   usePolling(loadDashboard, 4000, Boolean(token));
+  usePolling(loadBilling, 6000, Boolean(token));
+
+  useEffect(() => {
+    return () => {
+      if (proofState.url) URL.revokeObjectURL(proofState.url);
+    };
+  }, [proofState.url]);
 
   const fetchDetail = useCallback(
     async (clientId) => {
@@ -525,6 +630,170 @@ export default function AdminDashboard() {
     });
   };
 
+  const loadPaymentProof = async (paymentId) => {
+    setProofState({ url: "", loading: true, error: "" });
+    try {
+      const { blob, contentType } = await apiFetchBlob(
+        `/admin/payments/${encodeURIComponent(paymentId)}/proof`,
+        { token }
+      );
+      const url = URL.createObjectURL(blob);
+      setProofState({ url, contentType, loading: false, error: "" });
+    } catch (error) {
+      if (!handleAuthFailure(error)) {
+        setProofState({ url: "", loading: false, error: error.message });
+      }
+    }
+  };
+
+  const closePaymentModal = () => {
+    if (proofState.url) URL.revokeObjectURL(proofState.url);
+    setPaymentModal(null);
+    setProofState({ url: "", loading: false, error: "" });
+    setApproveNotes("");
+    setRejectReason("");
+  };
+
+  const openPaymentModal = (payment) => {
+    setPaymentModal(payment);
+    setApproveNotes("");
+    setRejectReason("");
+    loadPaymentProof(payment.payment_id);
+  };
+
+  const handleApprovePayment = async () => {
+    if (!paymentModal) return;
+    setBillingBusy("approve");
+    try {
+      await apiRequest(`/admin/payments/${encodeURIComponent(paymentModal.payment_id)}/approve`, {
+        method: "POST",
+        token,
+        body: { notes: approveNotes.trim() },
+      });
+      notify(`Payment approved for ${paymentModal.organization_name || paymentModal.account_email || paymentModal.payment_id}.`, "live");
+      closePaymentModal();
+      await loadBilling();
+      await loadDashboard();
+    } catch (error) {
+      if (!handleAuthFailure(error)) notify(error.message || "Could not approve payment.", "danger");
+    } finally {
+      setBillingBusy("");
+    }
+  };
+
+  const handleRejectPayment = async () => {
+    if (!paymentModal) return;
+    const reason = rejectReason.trim();
+    if (reason.length < 2) {
+      notify("Enter a rejection reason with at least 2 characters.", "danger");
+      return;
+    }
+    setBillingBusy("reject");
+    try {
+      await apiRequest(`/admin/payments/${encodeURIComponent(paymentModal.payment_id)}/reject`, {
+        method: "POST",
+        token,
+        body: { reason },
+      });
+      notify(`Payment rejected for ${paymentModal.organization_name || paymentModal.account_email || paymentModal.payment_id}.`, "accent");
+      closePaymentModal();
+      await loadBilling();
+      await loadDashboard();
+    } catch (error) {
+      if (!handleAuthFailure(error)) notify(error.message || "Could not reject payment.", "danger");
+    } finally {
+      setBillingBusy("");
+    }
+  };
+
+  const fetchSubscriptionDetail = useCallback(
+    async (subscriptionId) => {
+      if (!subscriptionId || !token) return;
+      setSubscriptionDetailLoading(true);
+      setSubscriptionDetailError("");
+      try {
+        const result = await apiRequest(
+          `/admin/subscriptions/${encodeURIComponent(subscriptionId)}`,
+          { token }
+        );
+        setSubscriptionDetail(result);
+        setPlanDraft(result.subscription?.plan_id || "");
+      } catch (error) {
+        if (!handleAuthFailure(error)) {
+          setSubscriptionDetailError(error.message || "Could not load subscription.");
+        }
+      } finally {
+        setSubscriptionDetailLoading(false);
+      }
+    },
+    [token, handleAuthFailure]
+  );
+
+  const openSubscriptionDetail = (subscriptionId) => {
+    setSubscriptionModalId(subscriptionId);
+    setSubscriptionDetail(null);
+    setSubscriptionDetailError("");
+    setExtendDays("30");
+    fetchSubscriptionDetail(subscriptionId);
+  };
+
+  const closeSubscriptionModal = () => {
+    setSubscriptionModalId("");
+    setSubscriptionDetail(null);
+    setSubscriptionDetailError("");
+    setSubscriptionDetailLoading(false);
+    setPlanDraft("");
+  };
+
+  const handleChangePlan = async () => {
+    if (!subscriptionModalId || !planDraft) return;
+    setBillingBusy("plan");
+    try {
+      await apiRequest(
+        `/admin/subscriptions/${encodeURIComponent(subscriptionModalId)}/plan`,
+        { method: "PATCH", token, body: { plan_id: planDraft } }
+      );
+      notify("Subscription plan updated and workspace tiers synced.", "live");
+      await fetchSubscriptionDetail(subscriptionModalId);
+      await loadBilling();
+      await loadDashboard();
+    } catch (error) {
+      if (!handleAuthFailure(error)) notify(error.message || "Could not change plan.", "danger");
+    } finally {
+      setBillingBusy("");
+    }
+  };
+
+  const handleExtendSubscription = async () => {
+    if (!subscriptionModalId) return;
+    const days = Number(extendDays);
+    if (!Number.isInteger(days) || days < 1 || days > 365) {
+      notify("Extension must be a whole number of days between 1 and 365.", "danger");
+      return;
+    }
+    setBillingBusy("extend");
+    try {
+      await apiRequest(
+        `/admin/subscriptions/${encodeURIComponent(subscriptionModalId)}/extend`,
+        { method: "POST", token, body: { days } }
+      );
+      notify(`Subscription extended by ${days} day(s).`, "live");
+      await fetchSubscriptionDetail(subscriptionModalId);
+      await loadBilling();
+      await loadDashboard();
+    } catch (error) {
+      if (!handleAuthFailure(error)) notify(error.message || "Could not extend subscription.", "danger");
+    } finally {
+      setBillingBusy("");
+    }
+  };
+
+  const refreshEverything = () => {
+    loadDashboard();
+    loadBilling();
+    if (subscriptionModalId) fetchSubscriptionDetail(subscriptionModalId);
+  };
+
   const tierCounts = metrics?.tier_counts || { tier1: 0, tier2: 0, tier3: 0 };
   const totalClients = metrics?.total_clients ?? clients.length;
   const selectedSummary = clients.find((client) => client.client_id === selectedId);
@@ -543,6 +812,13 @@ export default function AdminDashboard() {
     if (tierFilter !== "all" && !(client.tiers || []).includes(tierFilter)) return false;
     return true;
   });
+
+  const filteredPayments = payments.filter(
+    (payment) => paymentFilter === "all" || payment.status === paymentFilter
+  );
+  const filteredSubscriptions = subscriptions.filter(
+    (sub) => subscriptionFilter === "all" || sub.status === subscriptionFilter
+  );
 
   if (!token) {
     return (
@@ -623,12 +899,12 @@ export default function AdminDashboard() {
           </span>
         }
         refreshButton={
-          <Button variant="secondary" size="sm" onClick={() => loadDashboard()}>
+          <Button variant="secondary" size="sm" onClick={refreshEverything}>
             Refresh
           </Button>
         }
         onLogout={() => logout()}
-        contentClassName={section === "clients" ? "max-w-7xl" : "max-w-6xl"}
+        contentClassName={["clients", "payments", "subscriptions"].includes(section) ? "max-w-7xl" : "max-w-6xl"}
       >
         {dashboardError ? (
           <Notice tone="danger" className="mb-5">
@@ -638,7 +914,19 @@ export default function AdminDashboard() {
 
         {section === "overview" ? (
           <div className="space-y-6">
-            <div className="grid gap-5 md:grid-cols-2 xl:grid-cols-4">
+            <div className="grid gap-5 md:grid-cols-2 xl:grid-cols-3">
+              <BigStat
+                label="Pending Payments"
+                value={formatNumber(metrics?.pending_payments ?? paymentCounts?.pending_review)}
+                hint="Manual proofs waiting for review"
+                accent="accent"
+              />
+              <BigStat
+                label="Active Subscriptions"
+                value={formatNumber(metrics?.active_subscriptions)}
+                hint="Approved and currently active"
+                accent="live"
+              />
               <BigStat
                 label="Total Clients"
                 value={formatNumber(totalClients)}
@@ -720,6 +1008,351 @@ export default function AdminDashboard() {
               </div>
             </Card>
           </div>
+        ) : null}
+
+        {section === "payments" ? (
+          <Card className="p-5 sm:p-6">
+            <SectionHeader
+              eyebrow="Manual payments"
+              title="Payment proof queue"
+              description="Open a payment to preview the uploaded proof, then approve it or reject it with a reason."
+            />
+            {billingError ? (
+              <Notice tone="danger" className="mb-4">
+                Billing data may be out of date: {billingError}
+              </Notice>
+            ) : null}
+
+            <div className="mb-5 flex flex-wrap items-end justify-between gap-4">
+              <div className="w-full max-w-xs">
+                <Field label="Payment status" htmlFor="admin-payment-filter">
+                  <select
+                    id="admin-payment-filter"
+                    value={paymentFilter}
+                    onChange={(event) => setPaymentFilter(event.target.value)}
+                    className={selectClass}
+                  >
+                    {PAYMENT_STATUS_OPTIONS.map((option) => (
+                      <option key={option.value} value={option.value}>
+                        {option.label}
+                        {paymentCounts && option.value !== "all"
+                          ? ` (${paymentCounts[option.value] ?? 0})`
+                          : paymentCounts && option.value === "all"
+                            ? ` (${paymentCounts.total ?? 0})`
+                            : ""}
+                      </option>
+                    ))}
+                  </select>
+                </Field>
+              </div>
+              {paymentCounts ? (
+                <div className="flex flex-wrap gap-2 text-xs font-semibold text-muted">
+                  <span className="rounded-full border border-amber-300/40 bg-amber-400/10 px-3 py-1 text-amber-200">
+                    Pending {paymentCounts.pending_review}
+                  </span>
+                  <span className="rounded-full border border-emerald-300/40 bg-emerald-400/10 px-3 py-1 text-emerald-200">
+                    Approved {paymentCounts.approved}
+                  </span>
+                  <span className="rounded-full border border-rose-300/40 bg-rose-400/10 px-3 py-1 text-rose-200">
+                    Rejected {paymentCounts.rejected}
+                  </span>
+                </div>
+              ) : null}
+            </div>
+
+            {filteredPayments.length === 0 ? (
+              <EmptyState
+                title={
+                  payments.length === 0
+                    ? "No payments yet"
+                    : paymentFilter === "pending_review"
+                      ? "No payments waiting for review"
+                      : "No matching payments"
+                }
+                description={
+                  payments.length === 0
+                    ? "Payment proofs uploaded through checkout or renewal appear here."
+                    : "Try a different status filter."
+                }
+              />
+            ) : (
+              <>
+                <div className="hidden overflow-x-auto rounded-xl border border-line/45 md:block">
+                  <table className="w-full min-w-[1040px] text-left text-sm">
+                    <thead className="bg-canvas-deep/55 text-[11px] uppercase tracking-[0.12em] text-subtle">
+                      <tr>
+                        <th className="px-4 py-3 font-semibold">Submitted</th>
+                        <th className="px-4 py-3 font-semibold">Organization</th>
+                        <th className="px-4 py-3 font-semibold">Plan</th>
+                        <th className="px-4 py-3 text-right font-semibold">Amount</th>
+                        <th className="px-4 py-3 font-semibold">Method</th>
+                        <th className="px-4 py-3 font-semibold">Reference</th>
+                        <th className="px-4 py-3 font-semibold">Status</th>
+                        <th className="px-4 py-3 text-right font-semibold"> </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line/35">
+                      {filteredPayments.map((payment) => (
+                        <tr
+                          key={payment.payment_id}
+                          onClick={() => openPaymentModal(payment)}
+                          className="cursor-pointer transition hover:bg-surface-raised/55"
+                        >
+                          <td className="px-4 py-3.5 text-muted">
+                            {formatDateTime(payment.submitted_at)}
+                            {payment.is_renewal ? (
+                              <span className="mt-1 block text-[11px] font-semibold uppercase tracking-wide text-accent">
+                                Renewal
+                              </span>
+                            ) : null}
+                          </td>
+                          <td className="px-4 py-3.5">
+                            <p className="font-semibold text-ink">
+                              {payment.organization_name || "Unnamed organization"}
+                            </p>
+                            <p className="mt-0.5 break-all text-xs text-subtle">
+                              {payment.account_email || "No email"}
+                            </p>
+                          </td>
+                          <td className="px-4 py-3.5 text-muted">
+                            {payment.plan_name || PLAN_BY_ID[payment.plan_id]?.name || payment.plan_id}
+                          </td>
+                          <td className="px-4 py-3.5 text-right font-semibold tabular-nums text-ink">
+                            RM{formatNumber(payment.amount_myr)}
+                          </td>
+                          <td className="px-4 py-3.5 text-muted">
+                            {payment.method === "duitnow_qr" ? "DuitNow QR" : "Bank transfer"}
+                          </td>
+                          <td className="px-4 py-3.5 text-muted">
+                            {payment.reference || "Not set"}
+                          </td>
+                          <td className="px-4 py-3.5">
+                            <Badge
+                              tone={
+                                payment.status === "approved"
+                                  ? "live"
+                                  : payment.status === "rejected"
+                                    ? "danger"
+                                    : "accent"
+                              }
+                            >
+                              {formatStatusLabel(payment.status)}
+                            </Badge>
+                          </td>
+                          <td className="px-4 py-3.5 text-right">
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                openPaymentModal(payment);
+                              }}
+                            >
+                              Review
+                            </Button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="space-y-3 md:hidden">
+                  {filteredPayments.map((payment) => (
+                    <button
+                      key={payment.payment_id}
+                      type="button"
+                      onClick={() => openPaymentModal(payment)}
+                      className="w-full rounded-xl border border-line/50 bg-canvas-deep/30 p-4 text-left transition hover:bg-surface-raised/45"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="truncate font-semibold text-ink">
+                            {payment.organization_name || "Unnamed organization"}
+                          </p>
+                          <p className="mt-0.5 break-all text-xs text-subtle">
+                            {payment.account_email || "No email"}
+                          </p>
+                        </div>
+                        <Badge
+                          tone={
+                            payment.status === "approved"
+                              ? "live"
+                              : payment.status === "rejected"
+                                ? "danger"
+                                : "accent"
+                          }
+                        >
+                          {formatStatusLabel(payment.status)}
+                        </Badge>
+                      </div>
+                      <p className="mt-3 text-sm font-semibold text-ink">
+                        RM{formatNumber(payment.amount_myr)} ·{" "}
+                        {payment.plan_name || PLAN_BY_ID[payment.plan_id]?.name || payment.plan_id}
+                      </p>
+                      <p className="mt-1 text-xs text-muted">
+                        {formatDateTime(payment.submitted_at)}
+                        {payment.reference ? ` · Ref ${payment.reference}` : ""}
+                      </p>
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </Card>
+        ) : null}
+
+        {section === "subscriptions" ? (
+          <Card className="p-5 sm:p-6">
+            <SectionHeader
+              eyebrow="Subscriptions"
+              title="Billing subscriptions"
+              description="Open a subscription to inspect payment and event history, change the plan, or extend the period by 30 days."
+            />
+            {billingError ? (
+              <Notice tone="danger" className="mb-4">
+                Billing data may be out of date: {billingError}
+              </Notice>
+            ) : null}
+
+            <div className="mb-5 max-w-xs">
+              <Field label="Subscription status" htmlFor="admin-subscription-filter">
+                <select
+                  id="admin-subscription-filter"
+                  value={subscriptionFilter}
+                  onChange={(event) => setSubscriptionFilter(event.target.value)}
+                  className={selectClass}
+                >
+                  {SUBSCRIPTION_STATUS_OPTIONS.map((status) => (
+                    <option key={status} value={status}>
+                      {status === "all" ? "All statuses" : formatStatusLabel(status)}
+                    </option>
+                  ))}
+                </select>
+              </Field>
+            </div>
+
+            {filteredSubscriptions.length === 0 ? (
+              <EmptyState
+                title={
+                  subscriptions.length === 0
+                    ? "No subscriptions yet"
+                    : "No matching subscriptions"
+                }
+                description={
+                  subscriptions.length === 0
+                    ? "Signed-in accounts that start checkout appear here."
+                    : "Try a different status filter."
+                }
+              />
+            ) : (
+              <>
+                <div className="hidden overflow-x-auto rounded-xl border border-line/45 md:block">
+                  <table className="w-full min-w-[1000px] text-left text-sm">
+                    <thead className="bg-canvas-deep/55 text-[11px] uppercase tracking-[0.12em] text-subtle">
+                      <tr>
+                        <th className="px-4 py-3 font-semibold">Organization</th>
+                        <th className="px-4 py-3 font-semibold">Workspace</th>
+                        <th className="px-4 py-3 font-semibold">Plan</th>
+                        <th className="px-4 py-3 font-semibold">Status</th>
+                        <th className="px-4 py-3 font-semibold">Period ends</th>
+                        <th className="px-4 py-3 font-semibold">Grace ends</th>
+                        <th className="px-4 py-3 text-right font-semibold">Days left</th>
+                        <th className="px-4 py-3 text-right font-semibold"> </th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-line/35">
+                      {filteredSubscriptions.map((sub) => (
+                        <tr
+                          key={sub.subscription_id}
+                          onClick={() => openSubscriptionDetail(sub.subscription_id)}
+                          className="cursor-pointer transition hover:bg-surface-raised/55"
+                        >
+                          <td className="px-4 py-3.5">
+                            <p className="font-semibold text-ink">
+                              {sub.organization_name || "Unnamed organization"}
+                            </p>
+                            <p className="mt-0.5 break-all text-xs text-subtle">
+                              {sub.account_email || "No email"}
+                            </p>
+                          </td>
+                          <td className="px-4 py-3.5 font-mono text-xs text-muted">
+                            {sub.client_id || "Not created"}
+                          </td>
+                          <td className="px-4 py-3.5 text-muted">
+                            {sub.plan?.name || PLAN_BY_ID[sub.plan_id]?.name || sub.plan_id}
+                          </td>
+                          <td className="px-4 py-3.5">
+                            <Badge tone={SUBSCRIPTION_TONES[sub.status] || "accent"}>
+                              {formatStatusLabel(sub.status)}
+                            </Badge>
+                            {sub.pending_payment ? (
+                              <span className="mt-1 block text-[11px] font-semibold text-accent">
+                                Payment pending review
+                              </span>
+                            ) : null}
+                          </td>
+                          <td className="px-4 py-3.5 text-muted">
+                            {sub.current_period_end ? formatDateTime(sub.current_period_end) : "Not set"}
+                          </td>
+                          <td className="px-4 py-3.5 text-muted">
+                            {sub.grace_ends_at ? formatDateTime(sub.grace_ends_at) : "Not set"}
+                          </td>
+                          <td className="px-4 py-3.5 text-right tabular-nums text-muted">
+                            {sub.days_remaining == null ? "Not active" : sub.days_remaining}
+                          </td>
+                          <td className="px-4 py-3.5 text-right">
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={(event) => {
+                                event.stopPropagation();
+                                openSubscriptionDetail(sub.subscription_id);
+                              }}
+                            >
+                              View
+                            </Button>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+
+                <div className="space-y-3 md:hidden">
+                  {filteredSubscriptions.map((sub) => (
+                    <button
+                      key={sub.subscription_id}
+                      type="button"
+                      onClick={() => openSubscriptionDetail(sub.subscription_id)}
+                      className="w-full rounded-xl border border-line/50 bg-canvas-deep/30 p-4 text-left transition hover:bg-surface-raised/45"
+                    >
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="min-w-0">
+                          <p className="truncate font-semibold text-ink">
+                            {sub.organization_name || "Unnamed organization"}
+                          </p>
+                          <p className="mt-0.5 break-all text-xs text-subtle">
+                            {sub.account_email || "No email"}
+                          </p>
+                        </div>
+                        <Badge tone={SUBSCRIPTION_TONES[sub.status] || "accent"}>
+                          {formatStatusLabel(sub.status)}
+                        </Badge>
+                      </div>
+                      <p className="mt-3 text-sm font-semibold text-ink">
+                        {sub.plan?.name || PLAN_BY_ID[sub.plan_id]?.name || sub.plan_id} · RM
+                        {formatNumber(sub.amount_myr)} / month
+                      </p>
+                      <p className="mt-1 text-xs text-muted">
+                        Period ends {sub.current_period_end ? formatDateTime(sub.current_period_end) : "Not set"}
+                      </p>
+                    </button>
+                  ))}
+                </div>
+              </>
+            )}
+          </Card>
         ) : null}
 
         {section === "clients" ? (
@@ -1407,6 +2040,523 @@ export default function AdminDashboard() {
                 </ol>
               )}
             </div>
+          </div>
+        ) : null}
+      </Modal>
+
+      <Modal
+        open={Boolean(paymentModal)}
+        onClose={() => {
+          if (!billingBusy) closePaymentModal();
+        }}
+        eyebrow="Payment review"
+        title={paymentModal?.organization_name || paymentModal?.account_email || "Payment"}
+        size="xl"
+        footer={
+          <Button variant="secondary" onClick={closePaymentModal} disabled={Boolean(billingBusy)}>
+            Close
+          </Button>
+        }
+      >
+        {paymentModal ? (
+          <div className="space-y-6">
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge
+                tone={
+                  paymentModal.status === "approved"
+                    ? "live"
+                    : paymentModal.status === "rejected"
+                      ? "danger"
+                      : "accent"
+                }
+              >
+                {formatStatusLabel(paymentModal.status)}
+              </Badge>
+              <Badge>{paymentModal.is_renewal ? "Renewal" : "Initial payment"}</Badge>
+              <span className="break-all font-mono text-xs text-subtle">
+                {paymentModal.payment_id}
+              </span>
+            </div>
+
+            <div className="grid gap-5 lg:grid-cols-2">
+              <div className="rounded-xl border border-line/45 bg-canvas-deep/30 p-5">
+                <h3 className="text-sm font-bold uppercase tracking-[0.12em] text-muted">
+                  Payment details
+                </h3>
+                <div className="mt-4 grid gap-4 sm:grid-cols-2">
+                  <InfoRow label="Organization">
+                    {paymentModal.organization_name || "Not set"}
+                  </InfoRow>
+                  <InfoRow label="Account email">
+                    {paymentModal.account_email || "Not set"}
+                  </InfoRow>
+                  <InfoRow label="Workspace client ID">
+                    {paymentModal.client_id || paymentModal.subscription_client_id || "Not created yet"}
+                  </InfoRow>
+                  <InfoRow label="Plan">
+                    {paymentModal.plan_name ||
+                      PLAN_BY_ID[paymentModal.plan_id]?.name ||
+                      paymentModal.plan_id}
+                  </InfoRow>
+                  <InfoRow label="Amount">
+                    RM{formatNumber(paymentModal.amount_myr)}{" "}
+                    <span className="text-xs text-subtle">(MYR, monthly)</span>
+                  </InfoRow>
+                  <InfoRow label="Method">
+                    {paymentModal.method === "duitnow_qr" ? "DuitNow QR" : "Bank transfer"}
+                  </InfoRow>
+                  <InfoRow label="Reference">{paymentModal.reference || "Not set"}</InfoRow>
+                  <InfoRow label="Submitted">{formatDateTime(paymentModal.submitted_at)}</InfoRow>
+                  <InfoRow label="Reviewed">
+                    {paymentModal.reviewed_at
+                      ? `${formatDateTime(paymentModal.reviewed_at)}${
+                          paymentModal.reviewed_by ? ` · ${paymentModal.reviewed_by}` : ""
+                        }`
+                      : "Pending"}
+                  </InfoRow>
+                  <InfoRow label="Proof file">
+                    {paymentModal.proof_file_name
+                      ? `${paymentModal.proof_file_name} (${Math.max(
+                          1,
+                          Math.round(Number(paymentModal.proof_size || 0) / 1024)
+                        )} KB)`
+                      : "Not set"}
+                  </InfoRow>
+                  {paymentModal.period_start || paymentModal.period_end ? (
+                    <InfoRow label="Applied period">
+                      {paymentModal.period_start ? formatDateTime(paymentModal.period_start) : "Not set"}{" "}
+                      to{" "}
+                      {paymentModal.period_end ? formatDateTime(paymentModal.period_end) : "Not set"}
+                    </InfoRow>
+                  ) : null}
+                  {paymentModal.notes ? (
+                    <InfoRow label="Client notes">{paymentModal.notes}</InfoRow>
+                  ) : null}
+                  {paymentModal.rejection_reason ? (
+                    <InfoRow label="Rejection reason">
+                      <span className="text-danger">{paymentModal.rejection_reason}</span>
+                    </InfoRow>
+                  ) : null}
+                </div>
+              </div>
+
+              <div className="rounded-xl border border-line/45 bg-canvas-deep/30 p-5">
+                <div className="flex items-center justify-between gap-3">
+                  <h3 className="text-sm font-bold uppercase tracking-[0.12em] text-muted">
+                    Payment proof
+                  </h3>
+                  <Button
+                    variant="secondary"
+                    size="sm"
+                    onClick={() => loadPaymentProof(paymentModal.payment_id)}
+                    disabled={proofState.loading}
+                  >
+                    Reload proof
+                  </Button>
+                </div>
+                {proofState.loading ? (
+                  <div className="mt-5 flex items-center justify-center gap-3 py-10 text-sm text-muted">
+                    <Spinner />
+                    Loading proof…
+                  </div>
+                ) : null}
+                {proofState.error ? (
+                  <Notice tone="danger" className="mt-4">
+                    {proofState.error}
+                  </Notice>
+                ) : null}
+                {!proofState.loading && !proofState.error && proofState.url ? (
+                  <div className="mt-4 space-y-3">
+                    {String(proofState.contentType || "").startsWith("image/") ? (
+                      <img
+                        src={proofState.url}
+                        alt="Payment proof preview"
+                        className="max-h-[460px] w-full rounded-xl border border-line/50 bg-white object-contain p-2"
+                      />
+                    ) : null}
+                    {String(proofState.contentType || "").includes("pdf") ? (
+                      <iframe
+                        title="Payment proof PDF"
+                        src={proofState.url}
+                        className="h-[460px] w-full rounded-xl border border-line/50 bg-white"
+                      />
+                    ) : null}
+                    <a
+                      href={proofState.url}
+                      target="_blank"
+                      rel="noreferrer"
+                      className="inline-flex text-sm font-semibold text-accent hover:underline"
+                    >
+                      Open proof in a new tab
+                    </a>
+                  </div>
+                ) : null}
+                {!proofState.loading && !proofState.error && !proofState.url ? (
+                  <p className="mt-4 text-sm text-subtle">No proof preview loaded.</p>
+                ) : null}
+              </div>
+            </div>
+
+            {paymentModal.status === "pending_review" ? (
+              <div className="grid gap-5 lg:grid-cols-2">
+                <div className="rounded-xl border border-emerald-400/30 bg-emerald-400/[0.05] p-5">
+                  <h3 className="text-sm font-bold uppercase tracking-[0.12em] text-emerald-200">
+                    Approve payment
+                  </h3>
+                  <p className="mt-2 text-sm leading-relaxed text-muted">
+                    Approval activates the subscription for 30 days (or extends renewals from the
+                    current period end) and emails the client.
+                  </p>
+                  <Field label="Approval notes (optional)" htmlFor="admin-approve-notes" className="mt-4">
+                    <textarea
+                      id="admin-approve-notes"
+                      value={approveNotes}
+                      onChange={(event) => setApproveNotes(event.target.value)}
+                      rows={2}
+                      maxLength={1000}
+                      placeholder="Reference or note for the audit log."
+                      className={inputClass}
+                      disabled={Boolean(billingBusy)}
+                    />
+                  </Field>
+                  <Button
+                    className="mt-4"
+                    onClick={handleApprovePayment}
+                    disabled={Boolean(billingBusy)}
+                  >
+                    {billingBusy === "approve" ? <Spinner className="h-4 w-4" /> : null}
+                    Approve payment
+                  </Button>
+                </div>
+
+                <div className="rounded-xl border border-rose-400/30 bg-rose-400/[0.05] p-5">
+                  <h3 className="text-sm font-bold uppercase tracking-[0.12em] text-rose-200">
+                    Reject payment
+                  </h3>
+                  <p className="mt-2 text-sm leading-relaxed text-muted">
+                    The client receives this reason by email and can upload a new proof. A renewal
+                    rejection leaves the current subscription status unchanged.
+                  </p>
+                  <Field label="Rejection reason" htmlFor="admin-reject-reason" className="mt-4">
+                    <textarea
+                      id="admin-reject-reason"
+                      value={rejectReason}
+                      onChange={(event) => setRejectReason(event.target.value)}
+                      rows={2}
+                      maxLength={1000}
+                      placeholder="Explain why the proof could not be verified."
+                      className={inputClass}
+                      disabled={Boolean(billingBusy)}
+                    />
+                  </Field>
+                  <Button
+                    variant="danger"
+                    className="mt-4"
+                    onClick={handleRejectPayment}
+                    disabled={Boolean(billingBusy)}
+                  >
+                    {billingBusy === "reject" ? <Spinner className="h-4 w-4" /> : null}
+                    Reject payment
+                  </Button>
+                </div>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+      </Modal>
+
+      <Modal
+        open={Boolean(subscriptionModalId)}
+        onClose={() => {
+          if (!billingBusy) closeSubscriptionModal();
+        }}
+        eyebrow="Subscription"
+        title={
+          subscriptionDetail?.subscription?.details?.organization_name ||
+          subscriptionDetail?.subscription?.account_email ||
+          subscriptionModalId ||
+          "Subscription"
+        }
+        size="xl"
+        footer={
+          <Button
+            variant="secondary"
+            onClick={closeSubscriptionModal}
+            disabled={Boolean(billingBusy)}
+          >
+            Close
+          </Button>
+        }
+      >
+        {subscriptionDetailLoading && !subscriptionDetail ? (
+          <div className="flex items-center justify-center gap-3 py-10 text-sm text-muted">
+            <Spinner />
+            Loading subscription…
+          </div>
+        ) : null}
+        {subscriptionDetailError ? (
+          <Notice tone="danger" className="mb-4">
+            {subscriptionDetailError}
+          </Notice>
+        ) : null}
+        {subscriptionDetail?.subscription ? (
+          <div className="space-y-6">
+            {(() => {
+              const sub = subscriptionDetail.subscription;
+              const details = sub.details || {};
+              const paymentsList = subscriptionDetail.payments || [];
+              const events = subscriptionDetail.events || [];
+              return (
+                <>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge tone={SUBSCRIPTION_TONES[sub.status] || "accent"}>
+                      {formatStatusLabel(sub.status)}
+                    </Badge>
+                    <Badge>{sub.plan?.name || PLAN_BY_ID[sub.plan_id]?.name || sub.plan_id}</Badge>
+                    <span className="break-all font-mono text-xs text-subtle">
+                      {sub.subscription_id}
+                    </span>
+                  </div>
+
+                  <div className="grid gap-5 lg:grid-cols-2">
+                    <div className="rounded-xl border border-line/45 bg-canvas-deep/30 p-5">
+                      <h3 className="text-sm font-bold uppercase tracking-[0.12em] text-muted">
+                        Subscription and client details
+                      </h3>
+                      <div className="mt-4 grid gap-4 sm:grid-cols-2">
+                        <InfoRow label="Organization">{details.organization_name || "Not set"}</InfoRow>
+                        <InfoRow label="Account email">{sub.account_email || "Not set"}</InfoRow>
+                        <InfoRow label="Workspace client ID">
+                          {sub.client_id || "Not created yet"}
+                        </InfoRow>
+                        <InfoRow label="Contact">
+                          {[details.contact_name, details.phone].filter(Boolean).join(" · ") ||
+                            "Not set"}
+                        </InfoRow>
+                        <InfoRow label="Website">{details.website || "Not set"}</InfoRow>
+                        <InfoRow label="Monthly price">
+                          RM{formatNumber(sub.amount_myr)} · ≈ USD{" "}
+                          {formatNumber(sub.amount_usd_estimate)}
+                        </InfoRow>
+                        <InfoRow label="Period start">
+                          {sub.current_period_start
+                            ? formatDateTime(sub.current_period_start)
+                            : "Not set"}
+                        </InfoRow>
+                        <InfoRow label="Period end">
+                          {sub.current_period_end
+                            ? formatDateTime(sub.current_period_end)
+                            : "Not set"}
+                        </InfoRow>
+                        <InfoRow label="Grace ends">
+                          {sub.grace_ends_at ? formatDateTime(sub.grace_ends_at) : "Not set"}
+                        </InfoRow>
+                        <InfoRow label="Days remaining">
+                          {sub.days_remaining == null ? "Not active" : `${sub.days_remaining} day(s)`}
+                        </InfoRow>
+                        <InfoRow label="Checkout redirect">
+                          {details.redirect_url || "Not set"}
+                        </InfoRow>
+                        <InfoRow label="Allowed origins">
+                          {details.allowed_origins || "Not set"}
+                        </InfoRow>
+                      </div>
+                    </div>
+
+                    <div className="space-y-5">
+                      <div className="rounded-xl border border-line/45 bg-canvas-deep/30 p-5">
+                        <h3 className="text-sm font-bold uppercase tracking-[0.12em] text-muted">
+                          Admin actions
+                        </h3>
+                        <div className="mt-4 space-y-4">
+                          <div>
+                            <Field label="Plan" htmlFor="admin-sub-plan">
+                              <div className="flex flex-wrap gap-2">
+                                <select
+                                  id="admin-sub-plan"
+                                  value={planDraft}
+                                  onChange={(event) => setPlanDraft(event.target.value)}
+                                  className={`${selectClass} min-w-0 flex-1`}
+                                  disabled={Boolean(billingBusy)}
+                                >
+                                  {PLANS.map((plan) => (
+                                    <option key={plan.id} value={plan.id}>
+                                      {plan.name} · RM{plan.priceMyr} / month
+                                    </option>
+                                  ))}
+                                </select>
+                                <Button
+                                  variant="secondary"
+                                  onClick={handleChangePlan}
+                                  disabled={Boolean(billingBusy) || planDraft === sub.plan_id}
+                                >
+                                  {billingBusy === "plan" ? <Spinner className="h-4 w-4" /> : null}
+                                  Change plan
+                                </Button>
+                              </div>
+                            </Field>
+                            <p className="mt-1.5 text-xs leading-relaxed text-subtle">
+                              Changing the plan also updates the linked workspace tiers when a
+                              workspace exists.
+                            </p>
+                          </div>
+
+                          <div>
+                            <Field label="Manual extension (days)" htmlFor="admin-sub-extend">
+                              <div className="flex flex-wrap gap-2">
+                                <input
+                                  id="admin-sub-extend"
+                                  type="number"
+                                  min="1"
+                                  max="365"
+                                  step="1"
+                                  value={extendDays}
+                                  onChange={(event) => setExtendDays(event.target.value)}
+                                  className={`${inputClass} w-28`}
+                                  disabled={Boolean(billingBusy)}
+                                />
+                                <Button
+                                  variant="secondary"
+                                  onClick={handleExtendSubscription}
+                                  disabled={Boolean(billingBusy) || !sub.client_id}
+                                >
+                                  {billingBusy === "extend" ? <Spinner className="h-4 w-4" /> : null}
+                                  Extend and reactivate
+                                </Button>
+                              </div>
+                            </Field>
+                            <p className="mt-1.5 text-xs leading-relaxed text-subtle">
+                              Extends from the current period end (or now if already expired), sets
+                              the subscription active, and clears reminder flags.
+                            </p>
+                          </div>
+                        </div>
+                      </div>
+
+                      {subscriptionDetail.client ? (
+                        <div className="rounded-xl border border-line/45 bg-canvas-deep/30 p-5">
+                          <h3 className="text-sm font-bold uppercase tracking-[0.12em] text-muted">
+                            Linked workspace
+                          </h3>
+                          <div className="mt-4 grid gap-4 sm:grid-cols-2">
+                            <InfoRow label="Name">
+                              {subscriptionDetail.client.name || "Unnamed client"}
+                            </InfoRow>
+                            <InfoRow label="Account status">
+                              {subscriptionDetail.client.status}
+                            </InfoRow>
+                            <InfoRow label="Tiers">
+                              {(subscriptionDetail.client.tiers || []).join(", ") || "None"}
+                            </InfoRow>
+                            <InfoRow label="Key prefix">
+                              <code className="text-xs">
+                                {subscriptionDetail.client.key_prefix || "Not set"}
+                              </code>
+                            </InfoRow>
+                          </div>
+                        </div>
+                      ) : null}
+                    </div>
+                  </div>
+
+                  <div>
+                    <h3 className="text-sm font-bold uppercase tracking-[0.12em] text-muted">
+                      Payments ({paymentsList.length})
+                    </h3>
+                    {paymentsList.length === 0 ? (
+                      <p className="mt-3 text-sm text-subtle">No payments submitted yet.</p>
+                    ) : (
+                      <div className="mt-3 overflow-x-auto rounded-xl border border-line/45">
+                        <table className="w-full min-w-[760px] text-left text-sm">
+                          <thead className="bg-canvas-deep/55 text-[11px] uppercase tracking-[0.12em] text-subtle">
+                            <tr>
+                              <th className="px-3 py-2.5 font-semibold">Submitted</th>
+                              <th className="px-3 py-2.5 font-semibold">Amount</th>
+                              <th className="px-3 py-2.5 font-semibold">Method</th>
+                              <th className="px-3 py-2.5 font-semibold">Reference</th>
+                              <th className="px-3 py-2.5 font-semibold">Status</th>
+                              <th className="px-3 py-2.5 font-semibold">Period applied</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-line/35">
+                            {paymentsList.map((payment) => (
+                              <tr
+                                key={payment.payment_id}
+                                className="cursor-pointer transition hover:bg-surface-raised/45"
+                                onClick={() => {
+                                  closeSubscriptionModal();
+                                  openPaymentModal(payment);
+                                }}
+                              >
+                                <td className="px-3 py-2.5 text-muted">
+                                  {formatDateTime(payment.submitted_at)}
+                                </td>
+                                <td className="px-3 py-2.5 font-semibold text-ink">
+                                  RM{formatNumber(payment.amount_myr)}
+                                </td>
+                                <td className="px-3 py-2.5 text-muted">
+                                  {payment.method === "duitnow_qr" ? "DuitNow QR" : "Bank transfer"}
+                                </td>
+                                <td className="px-3 py-2.5 text-muted">
+                                  {payment.reference || "Not set"}
+                                </td>
+                                <td className="px-3 py-2.5">
+                                  <Badge
+                                    tone={
+                                      payment.status === "approved"
+                                        ? "live"
+                                        : payment.status === "rejected"
+                                          ? "danger"
+                                          : "accent"
+                                    }
+                                  >
+                                    {formatStatusLabel(payment.status)}
+                                  </Badge>
+                                </td>
+                                <td className="px-3 py-2.5 text-muted">
+                                  {payment.period_end ? formatDateTime(payment.period_end) : "Not set"}
+                                </td>
+                              </tr>
+                            ))}
+                          </tbody>
+                        </table>
+                      </div>
+                    )}
+                  </div>
+
+                  <div>
+                    <h3 className="text-sm font-bold uppercase tracking-[0.12em] text-muted">
+                      Billing events ({events.length})
+                    </h3>
+                    {events.length === 0 ? (
+                      <p className="mt-3 text-sm text-subtle">No billing events recorded yet.</p>
+                    ) : (
+                      <ol className="mt-3 max-h-64 space-y-2 overflow-y-auto pr-1">
+                        {events.map((row) => (
+                          <li
+                            key={row.id}
+                            className="rounded-lg border border-line/40 bg-canvas-deep/30 p-3 text-xs"
+                          >
+                            <div className="flex flex-wrap items-start justify-between gap-2">
+                              <span className="font-semibold text-ink">{row.action}</span>
+                              <span className="text-subtle">{formatDateTime(row.at)}</span>
+                            </div>
+                            <p className="mt-1 text-muted">
+                              {row.actor_type}/{row.actor_id || "system"}
+                            </p>
+                            {row.details && Object.keys(row.details).length > 0 ? (
+                              <p className="mt-1 break-all font-mono text-[11px] text-subtle">
+                                {JSON.stringify(row.details)}
+                              </p>
+                            ) : null}
+                          </li>
+                        ))}
+                      </ol>
+                    )}
+                  </div>
+                </>
+              );
+            })()}
           </div>
         ) : null}
       </Modal>

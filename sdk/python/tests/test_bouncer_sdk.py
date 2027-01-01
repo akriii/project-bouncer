@@ -72,6 +72,22 @@ class TestSigning(unittest.TestCase):
         )
         self.assertEqual(claims["event_id"], "default")
 
+    def test_intent_token_ttl_is_capped_at_900_seconds(self):
+        with self.assertRaises(ValueError):
+            sdk.sign_intent_token(
+                self.SECRET, "org_shop", "visitor-42", ttl_seconds=901
+            )
+        token = sdk.sign_intent_token(
+            self.SECRET, "org_shop", "visitor-42", ttl_seconds=900, now=1
+        )
+        claims = jwt.decode(
+            token,
+            self.SECRET,
+            algorithms=["HS256"],
+            options={"verify_exp": False, "verify_iat": False},
+        )
+        self.assertEqual(claims["exp"], 901)
+
 
 class TestEntryTickets(unittest.TestCase):
     SECRET = "tenant-secret"

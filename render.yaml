@@ -72,6 +72,33 @@ services:
         sync: false
       - key: BOUNCER_REQUIRE_SHOPPER_AUTH
         value: "true"
+      # Step 5 manual billing. Payment proof storage uses the private Supabase
+      # Storage bucket bouncer-payment-proofs via the service role key (never
+      # expose this key to the frontend). Emails skip delivery if Resend is unset.
+      - key: SUPABASE_SERVICE_ROLE_KEY
+        sync: false
+      - key: PAYMENT_PROOF_BUCKET
+        value: bouncer-payment-proofs
+      - key: RESEND_API_KEY
+        sync: false
+      - key: EMAIL_FROM
+        sync: false
+      - key: EMAIL_REPLY_TO
+        sync: false
+      - key: PUBLIC_APP_URL
+        sync: false
+      - key: PAYMENT_DUITNOW_QR_URL
+        sync: false
+      - key: PAYMENT_DUITNOW_ID
+        sync: false
+      - key: PAYMENT_BANK_NAME
+        sync: false
+      - key: PAYMENT_BANK_ACCOUNT_NAME
+        sync: false
+      - key: PAYMENT_BANK_ACCOUNT_NUMBER
+        sync: false
+      - key: PAYMENT_SUPPORT_EMAIL
+        sync: false
       # Comma-separated client storefront origins.
       - key: CORS_ORIGINS
         sync: false
