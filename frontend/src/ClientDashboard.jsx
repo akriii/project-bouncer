@@ -17,6 +17,7 @@ import {
   validateRedirectUrl,
 } from "./utils/validation";
 import { SidebarLayout } from "./components/layout";
+import { QrCodeImage } from "./components/QrCodeImage";
 import {
   Badge,
   BigStat,
@@ -32,7 +33,7 @@ import {
   Toast,
 } from "./components/ui";
 
-const SECTION_IDS = ["overview", "setup", "controls", "api", "integration"];
+const SECTION_IDS = ["overview", "setup", "controls", "subscription", "payments", "api", "integration"];
 
 const NAV_GROUPS = [
   {
@@ -48,6 +49,13 @@ const NAV_GROUPS = [
     items: [{ id: "controls", label: "Drop controls", icon: "controls" }],
   },
   {
+    label: "Billing",
+    items: [
+      { id: "subscription", label: "Subscription", icon: "subscription" },
+      { id: "payments", label: "Payments", icon: "payments" },
+    ],
+  },
+  {
     label: "Connect",
     items: [
       { id: "api", label: "API", icon: "api" },
@@ -55,6 +63,8 @@ const NAV_GROUPS = [
     ],
   },
 ];
+
+const SUSPENDED_NAV_GROUPS = NAV_GROUPS.filter((group) => group.label === "Billing");
 
 const SECTION_META = {
   overview: {
@@ -69,6 +79,14 @@ const SECTION_META = {
     title: "Drop controls",
     description: "Trigger the Grand Shuffle or clear a lane only when you intend to act.",
   },
+  subscription: {
+    title: "Subscription",
+    description: "Review your plan, period, grace window, and submit renewal payment proof.",
+  },
+  payments: {
+    title: "Payments",
+    description: "Check every manual payment you submitted and the review outcome.",
+  },
   api: {
     title: "API keys & URLs",
     description: "Copy your client ID, secret key, API base, and waiting room links.",
@@ -78,6 +96,26 @@ const SECTION_META = {
     description: "A step by step connection guide tailored to your active tiers.",
   },
 };
+
+const emptyRenewalForm = {
+  method: "duitnow_qr",
+  reference: "",
+  notes: "",
+};
+
+const SUBSCRIPTION_TONES = {
+  active: "live",
+  grace: "accent",
+  suspended: "danger",
+  pending_payment: "info",
+  pending_review: "info",
+  approved: "accent",
+  rejected: "danger",
+};
+
+function formatPaymentStatus(status) {
+  return String(status || "").replaceAll("_", " ");
+}
 
 const emptyDraft = {
   redirect_url: "",
@@ -189,6 +227,17 @@ export default function ClientDashboard() {
   const [pageError, setPageError] = useState("");
   const [credentialsError, setCredentialsError] = useState("");
 
+  const [suspendedMode, setSuspendedMode] = useState(false);
+  const [billing, setBilling] = useState(null);
+  const [payments, setPayments] = useState([]);
+  const [billingError, setBillingError] = useState("");
+  const [billingNotice, setBillingNotice] = useState("");
+  const [billingBusy, setBillingBusy] = useState(false);
+  const [renewalForm, setRenewalForm] = useState(emptyRenewalForm);
+  const [renewalFile, setRenewalFile] = useState(null);
+  const [renewalFileKey, setRenewalFileKey] = useState(0);
+  const [renewalError, setRenewalError] = useState("");
+
   const [saving, setSaving] = useState(false);
   const [serverLanguage, setServerLanguage] = useState("python");
   const [flushLane, setFlushLane] = useState("auth_queue");
@@ -210,6 +259,14 @@ export default function ClientDashboard() {
     setConfig(null);
     setMetrics(null);
     setCredentials(null);
+    setSuspendedMode(false);
+    setBilling(null);
+    setPayments([]);
+    setBillingError("");
+    setBillingNotice("");
+    setRenewalForm(emptyRenewalForm);
+    setRenewalFile(null);
+    setRenewalError("");
     setDraft(emptyDraft);
     setFieldErrors({});
     setPageError("");
@@ -221,6 +278,10 @@ export default function ClientDashboard() {
 
   const handleAuthFailure = useCallback(
     (error) => {
+      if (error?.status === 403 && /suspended/i.test(error?.message || "")) {
+        setSuspendedMode(true);
+        return true;
+      }
       if (error?.status === 401 || error?.status === 403) {
         logout(error.message || "Session expired. Please sign in again.");
         return true;
@@ -236,6 +297,7 @@ export default function ClientDashboard() {
       const data = await apiRequest("/client/config", { token });
       setConfig(data);
       setDraft(configToDraft(data));
+      setSuspendedMode(false);
       setConfigError("");
     } catch (error) {
       if (!handleAuthFailure(error)) setConfigError(error.message);
@@ -266,16 +328,33 @@ export default function ClientDashboard() {
     }
   }, [token, handleAuthFailure]);
 
+  const loadBilling = useCallback(async () => {
+    if (!token) return;
+    try {
+      const [subscriptionData, paymentsData] = await Promise.all([
+        apiRequest("/client/subscription", { token }),
+        apiRequest("/client/payments", { token }),
+      ]);
+      setBilling(subscriptionData);
+      setPayments(paymentsData.payments || []);
+      setBillingError("");
+    } catch (error) {
+      if (!handleAuthFailure(error)) setBillingError(error.message);
+    }
+  }, [token, handleAuthFailure]);
+
   useEffect(() => {
     if (!token) return undefined;
     const timer = setTimeout(() => {
       loadConfig();
       loadCredentials();
+      loadBilling();
     }, 0);
     return () => clearTimeout(timer);
-  }, [token, loadConfig, loadCredentials]);
+  }, [token, loadConfig, loadCredentials, loadBilling]);
 
-  usePolling(loadMetrics, 3000, Boolean(token));
+  usePolling(loadMetrics, 3000, Boolean(token) && !suspendedMode);
+  usePolling(loadBilling, 10000, Boolean(token));
 
   const handleLogin = async (event) => {
     event.preventDefault();
@@ -370,9 +449,47 @@ export default function ClientDashboard() {
     loadConfig();
     loadMetrics();
     loadCredentials();
+    loadBilling();
   };
 
-  const stage = metrics?.drop_stage || config?.drop_stage || "Idle";
+  const submitRenewalPayment = async (event) => {
+    event.preventDefault();
+    setRenewalError("");
+    setBillingNotice("");
+    if (!renewalFile) {
+      setRenewalError("Choose a payment proof file before submitting.");
+      return;
+    }
+    if (renewalFile.size > 5 * 1024 * 1024) {
+      setRenewalError("Payment proof file must be 5 MB or smaller.");
+      return;
+    }
+    setBillingBusy(true);
+    try {
+      const formData = new FormData();
+      formData.append("method", renewalForm.method);
+      formData.append("reference", renewalForm.reference.trim());
+      formData.append("notes", renewalForm.notes.trim());
+      formData.append("proof_file", renewalFile, renewalFile.name);
+      await apiRequest("/client/subscription/payments", {
+        method: "POST",
+        token,
+        formData,
+      });
+      setRenewalForm(emptyRenewalForm);
+      setRenewalFile(null);
+      setRenewalFileKey((value) => value + 1);
+      setBillingNotice("Renewal payment proof received. Our team will review it and email you.");
+      await loadBilling();
+      notify("Renewal payment proof submitted.", "live");
+    } catch (error) {
+      if (!handleAuthFailure(error)) setRenewalError(error.message || "Could not submit payment proof.");
+    } finally {
+      setBillingBusy(false);
+    }
+  };
+
+  const stage = suspendedMode ? "Suspended" : metrics?.drop_stage || config?.drop_stage || "Idle";
   const isLive = Boolean(metrics?.is_live ?? config?.is_live);
   const holdingPool = metrics?.holding_pool_count ?? 0;
   const authQueue = metrics?.auth_queue_count ?? 0;
@@ -465,6 +582,18 @@ export default function ClientDashboard() {
             {loginError ? (
               <Notice tone="danger" className="mt-4">
                 {loginError}
+                {/suspended/i.test(loginError) ? (
+                  <span className="mt-2 block">
+                    Sign in with your Bouncer account email at{" "}
+                    <a
+                      className="font-bold underline"
+                      href="/login?next=%2Fcheckout"
+                    >
+                      checkout
+                    </a>{" "}
+                    to submit a renewal payment.
+                  </span>
+                ) : null}
               </Notice>
             ) : null}
             <form onSubmit={handleLogin} className="mt-5 space-y-4">
@@ -509,7 +638,7 @@ export default function ClientDashboard() {
     );
   }
 
-  if (loading && !config) {
+  if (loading && !config && !suspendedMode) {
     return (
       <div className="flex min-h-screen items-center justify-center p-4">
         <Card className="flex w-full max-w-sm flex-col items-center gap-3 py-10 text-center">
@@ -520,7 +649,18 @@ export default function ClientDashboard() {
     );
   }
 
-  if (!config) {
+  if (suspendedMode && !billing) {
+    return (
+      <div className="flex min-h-screen items-center justify-center p-4">
+        <Card className="flex w-full max-w-sm flex-col items-center gap-3 py-10 text-center">
+          <Spinner className="h-7 w-7" />
+          <p className="text-sm text-muted">Loading your subscription…</p>
+        </Card>
+      </div>
+    );
+  }
+
+  if (!config && !suspendedMode) {
     return (
       <div className="flex min-h-screen items-center justify-center p-4">
         <Card className="w-full max-w-md">
@@ -546,18 +686,43 @@ export default function ClientDashboard() {
     );
   }
 
-  const displayName = config.name || clientId;
-  const activeTiers = config.tiers || [];
+  const activeConfig = config || {
+    name: clientId,
+    tiers: [],
+    event_id: "default",
+    redirect_url: "",
+    start_time: "",
+    process_rate: 0,
+    pre_auth_window_hours: 0,
+    drop_stage: "Suspended",
+    is_live: false,
+  };
+  const displayName = activeConfig.name || clientId;
+  const subscription = billing?.subscription || null;
+  const subscriptionStatus = subscription?.status || "";
+  const instructions = billing?.payment_instructions || null;
+  const subscriptionPlan = subscription?.plan || null;
+  const subscriptionPlanName = subscriptionPlan?.name || subscription?.plan_id || "Not set";
+  const canSubmitRenewal =
+    Boolean(subscription) &&
+    ["active", "grace", "suspended"].includes(subscriptionStatus) &&
+    !billing?.pending_payment;
+  const hasBankInstructions = Boolean(
+    instructions?.bank_name ||
+      instructions?.bank_account_name ||
+      instructions?.bank_account_number
+  );
+  const activeTiers = activeConfig.tiers || [];
   const hasTier2 = activeTiers.includes("tier2_waf");
   const hasTier3 = activeTiers.includes("tier3_lottery");
   const waitingRoomUrl = `${window.location.origin}/waiting-room?client_id=${encodeURIComponent(clientId)}`;
-  const eventId = config.event_id || "default";
-  const redirectUrl = config.redirect_url || "https://your-store.example/checkout";
+  const eventId = activeConfig.event_id || "default";
+  const redirectUrl = activeConfig.redirect_url || "https://your-store.example/checkout";
   const handoffParams = new URLSearchParams({
     client_id: clientId,
     event_id: eventId,
   });
-  if (config.redirect_url) handoffParams.set("return_to", config.redirect_url);
+  if (activeConfig.redirect_url) handoffParams.set("return_to", activeConfig.redirect_url);
   handoffParams.set("pre_auth_assertion", "<PRE_AUTH_ASSERTION>");
   if (hasTier3) handoffParams.set("intent_token", "<INTENT_TOKEN>");
   const handoffUrlTemplate = `${window.location.origin}/waiting-room?${handoffParams.toString()}`;
@@ -781,7 +946,11 @@ startWaitingRoom({
   const maskedSecret = credentials?.secret_key
     ? `${credentials.key_prefix || credentials.secret_key.slice(0, 8)}${"•".repeat(20)}`
     : "Loading…";
-  const meta = SECTION_META[section] || SECTION_META.overview;
+  const visibleSection =
+    suspendedMode && !["subscription", "payments"].includes(section)
+      ? "subscription"
+      : section;
+  const meta = SECTION_META[visibleSection] || SECTION_META.overview;
 
   return (
     <>
@@ -790,22 +959,30 @@ startWaitingRoom({
         workspaceName={displayName}
         workspaceMeta={clientId}
         workspaceBadge={
-          <Badge tone={stageTone(stage)}>
-            {isLive ? <span className="h-1.5 w-1.5 rounded-full bg-live" /> : null}
-            {stage}
-          </Badge>
+          suspendedMode ? (
+            <Badge tone="danger">Suspended</Badge>
+          ) : (
+            <Badge tone={stageTone(stage)}>
+              {isLive ? <span className="h-1.5 w-1.5 rounded-full bg-live" /> : null}
+              {stage}
+            </Badge>
+          )
         }
         roleLabel="Bouncer Client"
-        navGroups={NAV_GROUPS}
-        activeSection={section}
+        navGroups={suspendedMode ? SUSPENDED_NAV_GROUPS : NAV_GROUPS}
+        activeSection={visibleSection}
         onSelectSection={selectSection}
         pageTitle={meta.title}
         pageDescription={meta.description}
         statusNode={
-          <span className="hidden items-center gap-2 text-xs text-subtle sm:flex">
-            <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-live" />
-            Updates every 3s
-          </span>
+          suspendedMode ? (
+            <span className="hidden text-xs text-danger sm:flex">Workspace suspended</span>
+          ) : (
+            <span className="hidden items-center gap-2 text-xs text-subtle sm:flex">
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-live" />
+              Updates every 3s
+            </span>
+          )
         }
         refreshButton={
           <Button variant="secondary" size="sm" onClick={refreshAll}>
@@ -814,13 +991,20 @@ startWaitingRoom({
         }
         onLogout={() => logout()}
       >
-        {pageError ? (
+        {suspendedMode ? (
+          <Notice tone="danger" className="mb-5">
+            This workspace is suspended after the grace period. Drop controls and visitor traffic
+            stay disabled. Submit a renewal payment proof on the Subscription page to reactivate the
+            workspace after admin approval.
+          </Notice>
+        ) : null}
+        {pageError && !suspendedMode ? (
           <Notice tone="danger" className="mb-5">
             Live metrics are temporarily unavailable: {pageError}
           </Notice>
         ) : null}
 
-        {section === "overview" ? (
+        {visibleSection === "overview" ? (
           <div className="space-y-6">
             <div className="grid gap-5 md:grid-cols-2 xl:grid-cols-3">
               <BigStat
@@ -859,7 +1043,7 @@ startWaitingRoom({
               <SectionHeader
                 eyebrow="Current drop"
                 title="Event snapshot"
-                description={`Read only summary for event ${config.event_id}.`}
+                description={`Read only summary for event ${activeConfig.event_id}.`}
               />
               <div className="grid gap-6 sm:grid-cols-2 xl:grid-cols-4">
                 <div>
@@ -875,7 +1059,9 @@ startWaitingRoom({
                     Start time
                   </p>
                   <p className="mt-2 text-base font-semibold text-ink">
-                    {config.start_time ? formatDateTime(config.start_time) : "Manual Go Live"}
+                    {activeConfig.start_time
+                      ? formatDateTime(activeConfig.start_time)
+                      : "Manual Go Live"}
                   </p>
                 </div>
                 <div>
@@ -883,7 +1069,7 @@ startWaitingRoom({
                     Release rate
                   </p>
                   <p className="mt-2 text-base font-semibold text-ink">
-                    {config.process_rate} visitors / sec
+                    {activeConfig.process_rate} visitors / sec
                   </p>
                 </div>
                 <div>
@@ -891,7 +1077,7 @@ startWaitingRoom({
                     Preauth window
                   </p>
                   <p className="mt-2 text-base font-semibold text-ink">
-                    {config.pre_auth_window_hours} hours
+                    {activeConfig.pre_auth_window_hours} hours
                   </p>
                 </div>
                 <div className="sm:col-span-2">
@@ -899,8 +1085,8 @@ startWaitingRoom({
                     Subscribed tiers
                   </p>
                   <div className="mt-2 flex flex-wrap gap-2">
-                    {(config.tiers || []).length > 0 ? (
-                      (config.tiers || []).map((tier) => (
+                    {(activeConfig.tiers || []).length > 0 ? (
+                      (activeConfig.tiers || []).map((tier) => (
                         <Badge key={tier} tone={tierMeta(tier).tone}>
                           {tierMeta(tier).label}
                         </Badge>
@@ -915,7 +1101,7 @@ startWaitingRoom({
                     Redirect destination
                   </p>
                   <p className="mt-2 break-all text-sm text-muted">
-                    {config.redirect_url || "Not set"}
+                    {activeConfig.redirect_url || "Not set"}
                   </p>
                 </div>
               </div>
@@ -923,12 +1109,12 @@ startWaitingRoom({
           </div>
         ) : null}
 
-        {section === "setup" ? (
+        {visibleSection === "setup" ? (
           <Card className="p-6 sm:p-7">
             <SectionHeader
               eyebrow="Drop setup"
               title="How your waiting room behaves"
-              description={`Changes apply to event ${config.event_id}. Clearing the start time makes the drop manual only unless it is already live.`}
+              description={`Changes apply to event ${activeConfig.event_id}. Clearing the start time makes the drop manual only unless it is already live.`}
             />
             {configError ? (
               <Notice tone="danger" className="mb-4">
@@ -955,14 +1141,16 @@ startWaitingRoom({
                   Preauth opens
                 </p>
                 <p className="mt-2 text-[15px] text-ink">
-                  {formatDateTime(config.pre_auth_opens_at)}
+                  {formatDateTime(activeConfig.pre_auth_opens_at)}
                 </p>
               </div>
               <div>
                 <p className="text-xs font-semibold uppercase tracking-[0.14em] text-muted">
                   Preauth window
                 </p>
-                <p className="mt-2 text-[15px] text-ink">{config.pre_auth_window_hours} hours</p>
+                <p className="mt-2 text-[15px] text-ink">
+                  {activeConfig.pre_auth_window_hours} hours
+                </p>
               </div>
             </div>
             <form onSubmit={saveConfig} className="space-y-5">
@@ -1116,7 +1304,7 @@ startWaitingRoom({
           </Card>
         ) : null}
 
-        {section === "controls" ? (
+        {visibleSection === "controls" ? (
           <div className="grid max-w-5xl gap-6 lg:grid-cols-2">
             <Card className="p-6 sm:p-7">
               <SectionHeader
@@ -1163,7 +1351,438 @@ startWaitingRoom({
           </div>
         ) : null}
 
-        {section === "api" ? (
+        {visibleSection === "subscription" ? (
+          <div className="space-y-6">
+            {billingError ? (
+              <Notice tone="danger">Subscription data is temporarily unavailable: {billingError}</Notice>
+            ) : null}
+            {billingNotice ? <Notice tone="live">{billingNotice}</Notice> : null}
+            {!subscription ? (
+              <Card className="p-6 sm:p-7">
+                <SectionHeader
+                  eyebrow="Subscription"
+                  title="No active subscription found"
+                  description="This workspace does not have a billing subscription record yet. Contact Bouncer support if this looks wrong."
+                />
+              </Card>
+            ) : (
+              <>
+                <Card className="p-6 sm:p-7">
+                  <div className="flex flex-wrap items-start justify-between gap-4">
+                    <div>
+                      <SectionHeader
+                        eyebrow="Current subscription"
+                        title={subscriptionPlanName}
+                        description={
+                          subscriptionPlan?.summary ||
+                          "Monthly Bouncer plan billed in Malaysian Ringgit."
+                        }
+                      />
+                    </div>
+                    <Badge tone={SUBSCRIPTION_TONES[subscriptionStatus] || "accent"}>
+                      {formatPaymentStatus(subscriptionStatus)}
+                    </Badge>
+                  </div>
+
+                  <div className="mt-6 grid gap-5 sm:grid-cols-2 xl:grid-cols-3">
+                    <div>
+                      <p className="text-xs font-semibold uppercase tracking-[0.14em] text-muted">
+                        Monthly price
+                      </p>
+                      <p className="mt-2 text-lg font-bold text-ink">
+                        RM{formatNumber(subscription.amount_myr)}
+                        <span className="ml-1 text-sm font-normal text-muted">/ month</span>
+                      </p>
+                      <p className="mt-1 text-xs text-subtle">
+                        ≈ USD {formatNumber(subscription.amount_usd_estimate)} estimate. Charged in MYR.
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-xs font-semibold uppercase tracking-[0.14em] text-muted">
+                        Current period ends
+                      </p>
+                      <p className="mt-2 text-base font-semibold text-ink">
+                        {subscription.current_period_end
+                          ? formatDateTime(subscription.current_period_end)
+                          : "Not set"}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-xs font-semibold uppercase tracking-[0.14em] text-muted">
+                        Grace period ends
+                      </p>
+                      <p className="mt-2 text-base font-semibold text-ink">
+                        {subscription.grace_ends_at
+                          ? formatDateTime(subscription.grace_ends_at)
+                          : "Not set"}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-xs font-semibold uppercase tracking-[0.14em] text-muted">
+                        Days remaining
+                      </p>
+                      <p className="mt-2 text-base font-semibold text-ink">
+                        {subscription.days_remaining == null
+                          ? "Not active"
+                          : `${subscription.days_remaining} day(s)`}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-xs font-semibold uppercase tracking-[0.14em] text-muted">
+                        Billing cycle
+                      </p>
+                      <p className="mt-2 text-base font-semibold text-ink">Monthly</p>
+                    </div>
+                    <div>
+                      <p className="text-xs font-semibold uppercase tracking-[0.14em] text-muted">
+                        Account email
+                      </p>
+                      <p className="mt-2 break-all text-base font-semibold text-ink">
+                        {subscription.account_email || "Not set"}
+                      </p>
+                    </div>
+                  </div>
+
+                  {subscriptionStatus === "grace" ? (
+                    <Notice tone="accent" className="mt-5">
+                      Your workspace is in its 3 day grace period. Submit a renewal proof before{" "}
+                      {formatDateTime(subscription.grace_ends_at)} to avoid suspension.
+                    </Notice>
+                  ) : null}
+                  {subscriptionStatus === "suspended" ? (
+                    <Notice tone="danger" className="mt-5">
+                      Your workspace is suspended after the grace period. Submit a renewal proof
+                      below. Once an admin approves it, the workspace reactivates automatically.
+                    </Notice>
+                  ) : null}
+                  {billing?.pending_payment ? (
+                    <Notice tone="info" className="mt-5">
+                      A renewal payment proof is under review. The workspace stays available while
+                      it waits for approval.
+                    </Notice>
+                  ) : null}
+                </Card>
+
+                {canSubmitRenewal ? (
+                  <>
+                    <Card className="p-6 sm:p-7">
+                      <SectionHeader
+                        eyebrow="Renewal"
+                        title="Pay for the next 30 days"
+                        description={`Send RM${formatNumber(
+                          subscription.amount_myr
+                        )} using DuitNow QR or bank transfer, then upload your receipt. The USD amount is only an estimate.`}
+                      />
+                      <div className="mt-5 grid gap-5 lg:grid-cols-2">
+                        <div className="rounded-xl border border-line-strong/45 bg-canvas-deep/35 p-5">
+                          <p className="text-xs font-bold uppercase tracking-[0.14em] text-accent">
+                            DuitNow QR
+                          </p>
+                          {instructions?.duitnow_qr_url ? (
+                            <QrCodeImage
+                              src={instructions.duitnow_qr_url}
+                              alt="DuitNow QR payment code"
+                              theme="dark"
+                            />
+                          ) : (
+                            <p className="mt-3 text-sm leading-relaxed text-muted">
+                              The DuitNow QR image is not set yet. Contact Bouncer support for the
+                              QR code before paying.
+                            </p>
+                          )}
+                          {instructions?.duitnow_id ? (
+                            <div className="mt-4">
+                              <p className="text-[11px] font-semibold uppercase tracking-[0.12em] text-subtle">
+                                DuitNow ID
+                              </p>
+                              <div className="mt-1.5 flex items-center gap-2 rounded-lg border border-line-strong/45 bg-canvas-deep/45 p-2.5">
+                                <code className="min-w-0 flex-1 break-all font-mono text-sm text-ink">
+                                  {instructions.duitnow_id}
+                                </code>
+                                <CopyButton value={instructions.duitnow_id} />
+                              </div>
+                            </div>
+                          ) : null}
+                        </div>
+                        <div className="rounded-xl border border-line-strong/45 bg-canvas-deep/35 p-5">
+                          <p className="text-xs font-bold uppercase tracking-[0.14em] text-accent">
+                            Bank transfer
+                          </p>
+                          {hasBankInstructions ? (
+                            <dl className="mt-3 space-y-3 text-sm">
+                              {instructions.bank_name ? (
+                                <div>
+                                  <dt className="text-[11px] font-semibold uppercase tracking-[0.12em] text-subtle">
+                                    Bank
+                                  </dt>
+                                  <dd className="mt-0.5 font-semibold text-ink">
+                                    {instructions.bank_name}
+                                  </dd>
+                                </div>
+                              ) : null}
+                              {instructions.bank_account_name ? (
+                                <div>
+                                  <dt className="text-[11px] font-semibold uppercase tracking-[0.12em] text-subtle">
+                                    Account name
+                                  </dt>
+                                  <dd className="mt-0.5 font-semibold text-ink">
+                                    {instructions.bank_account_name}
+                                  </dd>
+                                </div>
+                              ) : null}
+                              {instructions.bank_account_number ? (
+                                <div>
+                                  <dt className="text-[11px] font-semibold uppercase tracking-[0.12em] text-subtle">
+                                    Account number
+                                  </dt>
+                                  <dd className="mt-1.5 flex items-center gap-2 rounded-lg border border-line-strong/45 bg-canvas-deep/45 p-2.5">
+                                    <code className="min-w-0 flex-1 break-all font-mono text-sm text-ink">
+                                      {instructions.bank_account_number}
+                                    </code>
+                                    <CopyButton value={instructions.bank_account_number} />
+                                  </dd>
+                                </div>
+                              ) : null}
+                            </dl>
+                          ) : (
+                            <p className="mt-3 text-sm leading-relaxed text-muted">
+                              Bank transfer details are not set yet. Contact Bouncer support before
+                              paying.
+                            </p>
+                          )}
+                        </div>
+                      </div>
+                      {instructions?.support_email ? (
+                        <p className="mt-4 text-sm text-muted">
+                          Payment questions?{" "}
+                          <a
+                            className="font-semibold text-accent hover:underline"
+                            href={`mailto:${instructions.support_email}`}
+                          >
+                            {instructions.support_email}
+                          </a>
+                        </p>
+                      ) : null}
+                    </Card>
+
+                    <Card className="p-6 sm:p-7">
+                      <SectionHeader
+                        eyebrow="Renewal payment"
+                        title="Upload renewal proof"
+                        description="Required before review. PDF, PNG, JPEG, or WebP up to 5 MB. An admin reviews every renewal manually."
+                      />
+                      {renewalError ? (
+                        <Notice tone="danger" className="mt-4">
+                          {renewalError}
+                        </Notice>
+                      ) : null}
+                      <form onSubmit={submitRenewalPayment} className="mt-5 space-y-5" noValidate>
+                        <div className="grid gap-5 sm:grid-cols-2">
+                          <Field label="Payment method" htmlFor="client-renewal-method">
+                            <select
+                              id="client-renewal-method"
+                              value={renewalForm.method}
+                              onChange={(event) =>
+                                setRenewalForm((prev) => ({
+                                  ...prev,
+                                  method: event.target.value,
+                                }))
+                              }
+                              className={selectClass}
+                            >
+                              <option value="duitnow_qr">DuitNow QR</option>
+                              <option value="bank_transfer">Bank transfer</option>
+                            </select>
+                          </Field>
+                          <Field
+                            label="Reference number (optional)"
+                            htmlFor="client-renewal-reference"
+                            hint="Transaction ID or bank reference from your receipt."
+                          >
+                            <input
+                              id="client-renewal-reference"
+                              type="text"
+                              value={renewalForm.reference}
+                              onChange={(event) =>
+                                setRenewalForm((prev) => ({
+                                  ...prev,
+                                  reference: event.target.value,
+                                }))
+                              }
+                              placeholder="e.g. DU1234567890"
+                              maxLength={255}
+                              className={inputClass}
+                            />
+                          </Field>
+                        </div>
+                        <Field
+                          label="Payment proof file"
+                          htmlFor="client-renewal-file"
+                          hint="Required. PDF, PNG, JPEG, or WebP. Maximum 5 MB."
+                        >
+                          <input
+                            key={renewalFileKey}
+                            id="client-renewal-file"
+                            type="file"
+                            accept=".pdf,.png,.jpg,.jpeg,.webp,application/pdf,image/png,image/jpeg,image/webp"
+                            onChange={(event) => {
+                              setRenewalFile(event.target.files?.[0] || null);
+                              setRenewalError("");
+                            }}
+                            className={inputClass}
+                            required
+                          />
+                        </Field>
+                        {renewalFile ? (
+                          <p className="text-xs font-semibold text-muted">
+                            Selected: {renewalFile.name} ({Math.max(1, Math.round(renewalFile.size / 1024))} KB)
+                          </p>
+                        ) : null}
+                        <Field label="Notes (optional)" htmlFor="client-renewal-notes">
+                          <textarea
+                            id="client-renewal-notes"
+                            value={renewalForm.notes}
+                            onChange={(event) =>
+                              setRenewalForm((prev) => ({ ...prev, notes: event.target.value }))
+                            }
+                            placeholder="Anything the reviewer should know about this payment."
+                            maxLength={1000}
+                            rows={3}
+                            className={inputClass}
+                          />
+                        </Field>
+                        <Button type="submit" disabled={billingBusy}>
+                          {billingBusy ? <Spinner className="h-4 w-4" /> : null}
+                          Submit renewal proof
+                        </Button>
+                      </form>
+                    </Card>
+                  </>
+                ) : null}
+              </>
+            )}
+          </div>
+        ) : null}
+
+        {visibleSection === "payments" ? (
+          <div className="space-y-6">
+            {billingError ? (
+              <Notice tone="danger">Payment history is temporarily unavailable: {billingError}</Notice>
+            ) : null}
+            <Card className="p-6 sm:p-7">
+              <SectionHeader
+                eyebrow="Billing history"
+                title="Payment records"
+                description="Every manual payment submitted for this workspace, including onboarding and renewal proofs."
+              />
+              {payments.length === 0 ? (
+                <p className="mt-5 text-sm text-subtle">No payments submitted yet.</p>
+              ) : (
+                <>
+                  <div className="mt-5 hidden overflow-x-auto rounded-xl border border-line/45 md:block">
+                    <table className="w-full min-w-[860px] text-left text-sm">
+                      <thead className="bg-canvas-deep/55 text-[11px] uppercase tracking-[0.12em] text-subtle">
+                        <tr>
+                          <th className="px-4 py-3 font-semibold">Submitted</th>
+                          <th className="px-4 py-3 font-semibold">Amount</th>
+                          <th className="px-4 py-3 font-semibold">Method</th>
+                          <th className="px-4 py-3 font-semibold">Reference</th>
+                          <th className="px-4 py-3 font-semibold">Proof</th>
+                          <th className="px-4 py-3 font-semibold">Status</th>
+                          <th className="px-4 py-3 font-semibold">Reviewed</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-line/35">
+                        {payments.map((payment) => (
+                          <tr key={payment.payment_id}>
+                            <td className="px-4 py-3.5 text-muted">
+                              {formatDateTime(payment.submitted_at)}
+                            </td>
+                            <td className="px-4 py-3.5 font-semibold text-ink">
+                              RM{formatNumber(payment.amount_myr)}
+                            </td>
+                            <td className="px-4 py-3.5 text-muted">
+                              {payment.method === "duitnow_qr" ? "DuitNow QR" : "Bank transfer"}
+                            </td>
+                            <td className="px-4 py-3.5 text-muted">
+                              {payment.reference || "Not set"}
+                            </td>
+                            <td className="px-4 py-3.5 text-muted">
+                              {payment.proof_file_name || "Not set"}
+                            </td>
+                            <td className="px-4 py-3.5">
+                              <Badge
+                                tone={
+                                  payment.status === "approved"
+                                    ? "live"
+                                    : payment.status === "rejected"
+                                      ? "danger"
+                                      : "accent"
+                                }
+                              >
+                                {formatPaymentStatus(payment.status)}
+                              </Badge>
+                              {payment.rejection_reason ? (
+                                <p className="mt-1 text-xs text-danger">
+                                  {payment.rejection_reason}
+                                </p>
+                              ) : null}
+                            </td>
+                            <td className="px-4 py-3.5 text-muted">
+                              {payment.reviewed_at ? formatDateTime(payment.reviewed_at) : "Pending"}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
+                  <div className="mt-5 space-y-3 md:hidden">
+                    {payments.map((payment) => (
+                      <div
+                        key={payment.payment_id}
+                        className="rounded-xl border border-line/45 bg-canvas-deep/30 p-4"
+                      >
+                        <div className="flex items-start justify-between gap-3">
+                          <p className="font-semibold text-ink">
+                            RM{formatNumber(payment.amount_myr)} ·{" "}
+                            {payment.method === "duitnow_qr" ? "DuitNow QR" : "Bank transfer"}
+                          </p>
+                          <Badge
+                            tone={
+                              payment.status === "approved"
+                                ? "live"
+                                : payment.status === "rejected"
+                                  ? "danger"
+                                  : "accent"
+                            }
+                          >
+                            {formatPaymentStatus(payment.status)}
+                          </Badge>
+                        </div>
+                        <p className="mt-2 text-xs text-muted">
+                          Submitted {formatDateTime(payment.submitted_at)}
+                          {payment.reference ? ` · Ref ${payment.reference}` : ""}
+                        </p>
+                        {payment.proof_file_name ? (
+                          <p className="mt-1 break-all text-xs text-subtle">
+                            Proof: {payment.proof_file_name}
+                          </p>
+                        ) : null}
+                        {payment.rejection_reason ? (
+                          <p className="mt-2 text-xs font-semibold text-danger">
+                            Reason: {payment.rejection_reason}
+                          </p>
+                        ) : null}
+                      </div>
+                    ))}
+                  </div>
+                </>
+              )}
+            </Card>
+          </div>
+        ) : null}
+
+        {visibleSection === "api" ? (
           <Card className="p-6 sm:p-7">
             <SectionHeader
               eyebrow="Credentials"
@@ -1247,7 +1866,7 @@ startWaitingRoom({
           </Card>
         ) : null}
 
-        {section === "integration" ? (
+        {visibleSection === "integration" ? (
           <div className="space-y-5">
             <Card>
               <SectionHeader

@@ -24,12 +24,14 @@ from db.session import dispose as dispose_database, init_engine, ping as ping_da
 from middleware.observability import RequestContextMiddleware
 from repositories.postgres import PostgresTenantRepository
 from repositories.redis_backend import RedisTenantRepository
+from services.billing import run_billing_scheduler
+from services.billing_context import build_billing_service
 from services.tenant_service import TenantService, ensure_demo_client
 from services.worker import run_multi_tenant_dispatcher
 from services.scheduler import run_auto_start_scheduler
 from services.connection_manager import manager
 from services.sessions import run_session_reconciler
-from routers import shopper_auth, queue, waiting_room, admin, client, ops
+from routers import shopper_auth, queue, waiting_room, admin, admin_billing, billing, client, ops
 
 configure_logging()
 
@@ -134,6 +136,7 @@ async def _background_startup(app: FastAPI, tenant_service: TenantService) -> No
             asyncio.create_task(run_auto_start_scheduler(app.state.redis, tenant_service)),
             asyncio.create_task(manager.listen_to_redis()),
             asyncio.create_task(run_session_reconciler(app.state.redis, tenant_service)),
+            asyncio.create_task(run_billing_scheduler(app.state.redis, app.state.billing_service)),
         ]
         app.state.startup_complete = True
     except asyncio.CancelledError:
@@ -168,6 +171,7 @@ async def lifespan(app: FastAPI):
     repository = _build_tenant_repository(app)
     tenant_service = TenantService(app.state.redis, repository)
     app.state.tenant_service = tenant_service
+    app.state.billing_service = build_billing_service(tenant_service)
 
     logger.info(
         "Startup targets: redis=%s database=%s",
@@ -233,5 +237,7 @@ app.include_router(shopper_auth.router)
 app.include_router(queue.router)
 app.include_router(waiting_room.router)
 app.include_router(admin.router)
+app.include_router(admin_billing.router)
+app.include_router(billing.router)
 app.include_router(client.router)
 app.include_router(ops.router)

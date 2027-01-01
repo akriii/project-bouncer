@@ -17,6 +17,10 @@ class TicketSigningError(RuntimeError):
     """Raised when a tenant has no configured signing secret."""
 
 
+class SessionNotFoundError(RuntimeError):
+    """Raised when a session hash is missing or has no tenant binding."""
+
+
 class TicketRedemptionError(RuntimeError):
     """Raised when an entry ticket is missing, forged, expired or replayed."""
 
@@ -33,7 +37,11 @@ async def _config_for(redis_client, client_id: str, tenant_service) -> dict:
 
 async def publish_entry_ticket(redis_client, session_id: str, tenant_service=None) -> str:
     session_info = decode_hash(await redis_client.hgetall(keys.session(session_id)))
-    client_id = session_info.get("client_id") or "default_client"
+    client_id = session_info.get("client_id")
+    if not session_info or not client_id:
+        raise SessionNotFoundError(
+            f"Session {session_id!r} is missing or has no client_id; refusing to issue a ticket."
+        )
 
     client_config = await _config_for(redis_client, client_id, tenant_service)
 

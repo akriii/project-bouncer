@@ -88,6 +88,15 @@ DB_FORCE_NULL_POOL = parse_bool(os.environ.get("DB_FORCE_NULL_POOL"), default=Fa
 SUPABASE_URL = (os.environ.get("SUPABASE_URL") or "").strip().rstrip("/")
 SUPABASE_JWKS_URL = (os.environ.get("SUPABASE_JWKS_URL") or "").strip()
 SUPABASE_JWT_SECRET = (os.environ.get("SUPABASE_JWT_SECRET") or "").strip()
+# Service-role key is used only by the backend for private Supabase Storage
+# (payment proof uploads and short-lived signed URLs). Never expose it to the
+# frontend or commit it to source control.
+SUPABASE_SERVICE_ROLE_KEY = (os.environ.get("SUPABASE_SERVICE_ROLE_KEY") or "").strip()
+PAYMENT_PROOF_BUCKET = (os.environ.get("PAYMENT_PROOF_BUCKET") or "bouncer-payment-proofs").strip()
+PAYMENT_PROOF_MAX_BYTES = parse_int(os.environ.get("PAYMENT_PROOF_MAX_BYTES"), 5 * 1024 * 1024)
+PAYMENT_PROOF_SIGNED_URL_TTL_SECONDS = parse_int(
+    os.environ.get("PAYMENT_PROOF_SIGNED_URL_TTL_SECONDS"), 300
+)
 SUPABASE_AUDIENCE = (os.environ.get("SUPABASE_AUDIENCE") or "authenticated").strip()
 SUPABASE_ISSUER = (os.environ.get("SUPABASE_ISSUER") or "").strip() or (
     f"{SUPABASE_URL}/auth/v1" if SUPABASE_URL else ""
@@ -96,6 +105,21 @@ SUPABASE_LEEWAY_SECONDS = parse_int(os.environ.get("SUPABASE_LEEWAY_SECONDS"), 3
 # Deployments that do not sell pre-auth/fast-pass can run Tier 1 without shopper
 # identity. Flip this on to make missing Supabase config a startup failure.
 REQUIRE_SHOPPER_AUTH = parse_bool(os.environ.get("BOUNCER_REQUIRE_SHOPPER_AUTH"), default=False)
+
+# --------------------------------------------------------------- billing/email
+# Step 5 manual subscription billing. Emails are sent through Resend when
+# configured; missing email config is logged and skipped rather than breaking
+# payment review.
+RESEND_API_KEY = (os.environ.get("RESEND_API_KEY") or "").strip()
+EMAIL_FROM = (os.environ.get("EMAIL_FROM") or "").strip()
+EMAIL_REPLY_TO = (os.environ.get("EMAIL_REPLY_TO") or "").strip()
+PUBLIC_APP_URL = (os.environ.get("PUBLIC_APP_URL") or "http://localhost:5174").strip().rstrip("/")
+PAYMENT_DUITNOW_QR_URL = (os.environ.get("PAYMENT_DUITNOW_QR_URL") or "").strip()
+PAYMENT_DUITNOW_ID = (os.environ.get("PAYMENT_DUITNOW_ID") or "").strip()
+PAYMENT_BANK_NAME = (os.environ.get("PAYMENT_BANK_NAME") or "").strip()
+PAYMENT_BANK_ACCOUNT_NAME = (os.environ.get("PAYMENT_BANK_ACCOUNT_NAME") or "").strip()
+PAYMENT_BANK_ACCOUNT_NUMBER = (os.environ.get("PAYMENT_BANK_ACCOUNT_NUMBER") or "").strip()
+PAYMENT_SUPPORT_EMAIL = (os.environ.get("PAYMENT_SUPPORT_EMAIL") or EMAIL_FROM or "").strip()
 
 VERSION = (
     os.environ.get("BOUNCER_VERSION")

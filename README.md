@@ -94,7 +94,6 @@ BOUNCER_ENCRYPTION_KEY=
 # Admin Dashboard Credentials
 ADMIN_USERNAME=admin
 ADMIN_PASSWORD=secure_admin_password_2026
-ADMIN_API_KEY=super_secure_admin_key_123
 
 # Local demo shortcuts: default_client, dev users, and Redis-only tenant
 # storage when DATABASE_URL is unset. Must be false in production.
@@ -115,6 +114,21 @@ PLATFORM_CLIENT_IP_HEADER=
 # projects can use SUPABASE_JWT_SECRET). Demo mode falls back to test_user/pwd.
 SUPABASE_URL=
 SUPABASE_JWT_SECRET=
+
+# Step 5 manual billing (see docs/OPERATIONS.md section 15)
+# Supabase service role key for the private payment proof bucket (backend only).
+SUPABASE_SERVICE_ROLE_KEY=
+# Resend billing emails (logged/skipped when blank).
+RESEND_API_KEY=
+EMAIL_FROM=Bouncer <billing@example.com>
+PUBLIC_APP_URL=http://localhost:5174
+# Manual payment instructions shown on checkout and dashboards.
+PAYMENT_DUITNOW_QR_URL=
+PAYMENT_DUITNOW_ID=
+PAYMENT_BANK_NAME=
+PAYMENT_BANK_ACCOUNT_NAME=
+PAYMENT_BANK_ACCOUNT_NUMBER=
+PAYMENT_SUPPORT_EMAIL=
 ```
 
 `DATABASE_URL` in `backend/.env` is the single source of truth for which database
@@ -188,6 +202,20 @@ Operational tooling (run from `backend/`):
 Tenant signing secrets are Fernet-encrypted at rest. Rotation keeps the previous
 secret valid for 24 hours so in-flight intent tokens are not rejected mid-drop.
 
+### 5. Manual Subscriptions & Onboarding (Step 5)
+
+Public signup and checkout use Supabase Auth when `VITE_SUPABASE_URL` and
+`VITE_SUPABASE_ANON_KEY` are configured in `frontend/.env`; otherwise they run
+in clearly labeled local preview mode and cannot create real subscriptions.
+
+Real flow: pick a monthly plan → save organization and drop details → pay via
+DuitNow QR or bank transfer and upload a proof file → admin approves the payment
+in `/admin` → click **Create workspace** to provision the tenant and reveal the
+plaintext secret once → subscription is active for 30 days with a 3-day grace
+period. Configure proof storage, Resend, and manual payment details per
+`docs/OPERATIONS.md` §15, and apply migration `0005_manual_subscriptions` before
+deploying billing code.
+
 ---
 
 ## 🎮 How to Test
@@ -257,7 +285,7 @@ including `request_id`, `method`, `path`, `status`, `duration_ms` and `client_ip
 ## 🧪 Automated Testing & Verification
 
 ### Security & Route Unit Tests
-Run the full database-free suite (redirect validation, bot signature blocks, trusted proxy evaluation, tenant ticket signing, replay defense, durable registry cache behavior, and admin provisioning):
+Run the full database-free suite (redirect validation, bot signature blocks, trusted proxy evaluation, tenant ticket signing, replay defense, durable registry cache behavior, admin provisioning, and manual billing lifecycle):
 
 ```bash
 cd backend
@@ -315,6 +343,6 @@ npm run build   # Production Vite bundle build
 - [x] **Phase 5:** Multi-tenant Client & Admin dashboards (drop config, controls, live metrics, provisioning).
 - [x] **Phase 6 (core):** Server SDKs (`sdk/python`, `sdk/node`) and browser SDK (`sdk/browser`) for signed handoff, intent tokens, and ticket verification/redemption. A React `useBouncer` hook wrapper remains optional.
 - [ ] **Phase 7:** "God Mode" split-screen interactive demo for prospective clients.
-- [ ] **Landing page:** marketing site explaining tiers and the Digital Dam (Step 3).
-- [ ] **Billing:** payment gateway and subscription billing (Step 5).
+- [x] **Landing page:** marketing site and public SaaS flow (Step 3).
+- [x] **Billing (code complete):** manual MYR subscription billing, proof review, one-time workspace creation, grace/suspension lifecycle, Resend emails, client Subscription/Payments pages, and admin payment/subscription management (Step 5). Migration `0005` and production env vars still need to be applied before live charging.
 

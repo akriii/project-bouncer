@@ -230,8 +230,9 @@ export const PLANS = [
     name: "Digital Dam",
     tier: "Tier 1",
     tiers: ["tier1_queue"],
-    price: null,
-    cadence: "per month",
+    priceMyr: 59,
+    usdEstimate: 14,
+    cadence: "monthly",
     summary: "The waiting room that keeps checkout alive during a traffic spike.",
     features: [
       "Fair first in, first out queue",
@@ -249,8 +250,9 @@ export const PLANS = [
     name: "Bot Shield",
     tier: "Tier 2",
     tiers: ["tier2_waf"],
-    price: null,
-    cadence: "per month",
+    priceMyr: 79,
+    usdEstimate: 19,
+    cadence: "monthly",
     summary: "Automatic filtering that keeps scripts and abuse away from your drop.",
     features: [
       "Bot signature blocking",
@@ -268,8 +270,9 @@ export const PLANS = [
     name: "Fair Drop",
     tier: "Tier 3",
     tiers: ["tier3_lottery"],
-    price: null,
-    cadence: "per month",
+    priceMyr: 99,
+    usdEstimate: 24,
+    cadence: "monthly",
     summary: "A holding pool and Grand Shuffle for drops where fairness is the point.",
     features: [
       "Signed visitor intent token",
@@ -287,8 +290,9 @@ export const PLANS = [
     name: "Complete Protection",
     tier: "All tiers",
     tiers: ["tier1_queue", "tier2_waf", "tier3_lottery"],
-    price: null,
-    cadence: "per month",
+    priceMyr: 189,
+    usdEstimate: 45,
+    cadence: "monthly",
     summary: "Everything Bouncer offers, combined for the highest demand drops.",
     features: [
       "Everything in Digital Dam",
@@ -391,19 +395,19 @@ export const PRICING_FAQS = [
       "Yes. Tiers are modular. You can start with one layer, such as Bot Shield, or combine all three for a major drop.",
   },
   {
-    question: "When will prices be listed?",
+    question: "How does payment work?",
     answer:
-      "Plan prices are being finalized. Until they are published, plan cards show that pricing is coming soon. You can still choose a plan to preview the signup and onboarding flow.",
-  },
-  {
-    question: "How does payment work right now?",
-    answer:
-      "Real payment collection is coming soon. Today the checkout screen shows a preview approval step and no money is charged.",
+      "Billing is monthly and charged in Malaysian Ringgit (MYR). The USD amount shown on each plan is a small estimate for reference only. After entering your organization and drop details, pay by DuitNow QR or bank transfer, then upload your payment proof for manual review.",
   },
   {
     question: "What happens after I pay?",
     answer:
-      "You complete a short onboarding form with your organization and drop details. Bouncer then creates your client ID and secret key and shows them once.",
+      "An admin reviews your proof. When it is approved, onboarding unlocks and you click Create workspace. Bouncer provisions your client ID and secret key and shows the secret once.",
+  },
+  {
+    question: "What happens if I do not renew on time?",
+    answer:
+      "You receive reminder emails 3 days and 1 day before the period ends. After the period ends you have a 3 day grace period to submit a renewal proof. If it is not approved by then, the workspace is suspended until a renewal is approved.",
   },
 ];
 
@@ -452,8 +456,8 @@ export const INTEGRATION_STEPS = [
   },
   {
     number: "02",
-    title: "Complete onboarding",
-    body: "Tell us about your organization, your storefront origin, and where cleared visitors should return.",
+    title: "Checkout and create your workspace",
+    body: "Enter your organization and drop details, submit your manual payment proof, and create your workspace after approval.",
   },
   {
     number: "03",

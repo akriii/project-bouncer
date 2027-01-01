@@ -16,6 +16,7 @@ if str(BACKEND_DIR) not in sys.path:
     sys.path.insert(0, str(BACKEND_DIR))
 
 from core.config import DATABASE_URL  # noqa: E402  (loads .env and normalizes driver)
+from db.migration_retry import run_with_retry  # noqa: E402
 from db.models import Base  # noqa: E402
 from db.session import pool_config  # noqa: E402
 
@@ -49,7 +50,7 @@ def do_run_migrations(connection) -> None:
         context.run_migrations()
 
 
-async def run_async_migrations() -> None:
+async def _migrate_once() -> None:
     # Reuse the app's connection settings. The important one is
     # `statement_cache_size=0` when DATABASE_URL points at a transaction pooler
     # (:6543): without it, asyncpg re-uses a prepared statement that the pooler
@@ -62,9 +63,15 @@ async def run_async_migrations() -> None:
         poolclass=pool.NullPool,
         connect_args=connect_args,
     )
-    async with connectable.connect() as connection:
-        await connection.run_sync(do_run_migrations)
-    await connectable.dispose()
+    try:
+        async with connectable.connect() as connection:
+            await connection.run_sync(do_run_migrations)
+    finally:
+        await connectable.dispose()
+
+
+async def run_async_migrations() -> None:
+    await run_with_retry(_migrate_once)
 
 
 def run_migrations_online() -> None:

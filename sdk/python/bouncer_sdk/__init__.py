@@ -25,6 +25,7 @@ from urllib import request as urlrequest
 import jwt
 
 DEFAULT_TTL_SECONDS = 300
+INTENT_MAX_TTL_SECONDS = 900
 PRE_AUTH_TYPE = "pre_auth_assertion"
 PRE_AUTH_AUDIENCE = "bouncer:pre-auth"
 INTENT_TYPE = "pre_cart_intent"
@@ -106,12 +107,17 @@ def sign_intent_token(
     """Sign a Tier 3 ``pre_cart_intent`` token for ``X-Intent-Token``.
 
     Each call mints a fresh single-use nonce (``jti``) unless one is supplied.
+    Bouncer rejects intent tokens whose remaining lifetime exceeds 900 seconds.
     """
     _require_text(secret, "secret")
     _require_text(client_id, "client_id")
     _require_text(subject, "subject")
     if ttl_seconds <= 0:
         raise ValueError("ttl_seconds must be positive")
+    if ttl_seconds > INTENT_MAX_TTL_SECONDS:
+        raise ValueError(
+            f"ttl_seconds must not exceed {INTENT_MAX_TTL_SECONDS} seconds"
+        )
     issued_at = int(now if now is not None else time.time())
     payload = {
         "type": INTENT_TYPE,

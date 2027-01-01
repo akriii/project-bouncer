@@ -96,6 +96,18 @@ export async function getCurrentUser() {
   return profileFromSupabaseUser(data.session?.user);
 }
 
+/**
+ * Returns the current Supabase access token for backend billing calls.
+ * Always empty in local preview mode, which never calls real billing APIs.
+ */
+export async function getSupabaseAccessToken() {
+  if (!isSupabaseConfigured) return "";
+  const client = getSupabaseClient();
+  const { data, error } = await client.auth.getSession();
+  if (error || !data.session?.access_token) return "";
+  return data.session.access_token;
+}
+
 export async function signInWithGoogle({ next = "/pricing" } = {}) {
   if (!isSupabaseConfigured) {
     const user = previewUser({

@@ -61,6 +61,23 @@ test("signIntentToken mints a unique jti per call", () => {
   assert.notEqual(a.jti, b.jti);
 });
 
+test("signIntentToken rejects lifetimes over 900 seconds", () => {
+  assert.throws(
+    () =>
+      signIntentToken("tenant-secret", "org_shop", "visitor-42", {
+        ttlSeconds: 901,
+      }),
+    /900/
+  );
+  const claims = decodePayload(
+    signIntentToken("tenant-secret", "org_shop", "visitor-42", {
+      ttlSeconds: 900,
+      now: 1,
+    })
+  );
+  assert.equal(claims.exp, 901);
+});
+
 test("verifyEntryTicket validates signature, type, client, expiry and rotation", () => {
   const now = 1_700_000_000;
   const claims = {

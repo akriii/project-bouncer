@@ -43,6 +43,9 @@ ENV/
 env.bak/
 venv.bak/
 
+# Local demo fallback storage for payment proofs
+backend/.payment_proofs/
+
 # ==========================================
 # Node.js & Frontend (Vite / React)
 # ==========================================
