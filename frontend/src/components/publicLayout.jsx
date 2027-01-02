@@ -48,7 +48,7 @@ function PublicHeader({ pathname }) {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [mobileOpen]);
 
-  const continuation = continuationFor(accountState);
+  const continuation = continuationFor(accountState, user);
 
   return (
     <header className="sticky top-0 z-50 border-b border-line/35 bg-canvas-deep/95 backdrop-blur-xl">

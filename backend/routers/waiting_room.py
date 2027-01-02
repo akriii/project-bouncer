@@ -20,13 +20,20 @@ async def waiting_room_ws(websocket: WebSocket, lane: str, session_id: str):
     # Lookup session info from Redis to determine tenant client_id and event.
     raw_session = await manager.redis.hgetall(keys.session(session_id))
     session_info = decode_hash(raw_session)
-    client_id = session_info.get("client_id") or "default_client"
-    event_id = session_info.get("event_id") or keys.EVENT_DEFAULT
 
-    # Reject unknown/expired sessions and lane spoofing before accepting.
-    if not session_info or lane not in VALID_LANES or session_info.get("lane") != lane:
+    # Reject unknown/expired sessions, missing tenant metadata and lane spoofing
+    # before accepting. Never fall back to another tenant like default_client.
+    if (
+        not session_info
+        or not session_info.get("client_id")
+        or lane not in VALID_LANES
+        or session_info.get("lane") != lane
+    ):
         await websocket.close(code=1008)
         return
+
+    client_id = session_info["client_id"]
+    event_id = session_info.get("event_id") or keys.EVENT_DEFAULT
 
     await manager.connect(session_id, websocket, lane, client_id=client_id, event_id=event_id)
     print(
@@ -74,6 +81,9 @@ async def waiting_room_ws(websocket: WebSocket, lane: str, session_id: str):
                 # how we learn that a silent peer is gone; a dead replica then
                 # lets the session reconciler clean up the heartbeat entry.
                 await asyncio.wait_for(websocket.receive_text(), timeout=HEARTBEAT_SECONDS)
+                # Refresh on client messages too: a chatty client must not be
+                # able to reset the receive timeout and let its session expire.
+                await manager.touch(session_id)
             except asyncio.TimeoutError:
                 await manager.touch(session_id)
                 await websocket.send_json({"status": "ping"})

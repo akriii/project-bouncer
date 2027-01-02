@@ -75,7 +75,7 @@ pip install -e sdk/python
 Available helpers:
 
 - `sign_pre_auth_assertion(secret, client_id, subject, *, email=None, ttl_seconds=300)`
-- `sign_intent_token(secret, client_id, subject, *, event_id="default", ttl_seconds=300, jti=None)`
+- `sign_intent_token(secret, client_id, subject, *, event_id="default", ttl_seconds=300, jti=None)` — `ttl_seconds` is capped at 900 seconds (Bouncer rejects longer-lived intent tokens).
 - `verify_entry_ticket(token, secret_or_secrets, *, client_id=None)`
 - `redeem_entry_ticket(api_base, ticket)`
 - `exchange_pre_auth_assertion(api_base, client_id, assertion)`
@@ -128,6 +128,8 @@ Exports:
   entry tickets. Rotation keeps the previous secret valid for 24 hours for
   verification; dashboard login and new entry-ticket signatures use the current
   secret.
+- Tier 3 intent tokens must include `exp`; Bouncer caps their remaining lifetime
+  at 15 minutes (900 seconds) and keeps the single-use `jti` nonce until expiry.
 - Pre-auth assertions are accepted at `POST /login` even when global Supabase
   visitor auth is not configured. Supabase access tokens remain supported as a
   backward-compatible option.

@@ -17,6 +17,7 @@ logger = logging.getLogger("uvicorn.error")
 
 ACTIVE_TTL_SECONDS = 90
 RECONCILE_INTERVAL_SECONDS = 30
+SESSION_TTL_SECONDS = 3600
 
 
 def _now() -> float:
@@ -31,6 +32,23 @@ async def heartbeat(redis_client, client_id: str, session_id: str, now: Optional
         await redis_client.zadd(active_sessions(client_id), {session_id: now or _now()})
     except Exception as exc:
         logger.warning("Failed to heartbeat session %s for %s: %s", session_id, client_id, exc)
+
+
+async def refresh_session(
+    redis_client,
+    client_id: str,
+    session_id: str,
+    ttl: int = SESSION_TTL_SECONDS,
+    now: Optional[float] = None,
+) -> None:
+    """Keep a live waiting-room session and its tenant hash alive."""
+    from core.redis_keys import session
+
+    await heartbeat(redis_client, client_id, session_id, now=now)
+    try:
+        await redis_client.expire(session(session_id), ttl)
+    except Exception as exc:
+        logger.warning("Failed to refresh session TTL %s for %s: %s", session_id, client_id, exc)
 
 
 async def forget(redis_client, client_id: str, session_id: str) -> None:

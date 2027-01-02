@@ -29,7 +29,7 @@ This guide explains the backend files, the API endpoints, and the technology cho
 
 | File | What it does |
 |---|---|
-| `main.py` | Creates the FastAPI app. On startup it checks secrets, connects Redis/Postgres, builds the tenant service, and starts background tasks (queue dispatcher, auto-start scheduler, WebSocket listener, session reconciler). Also adds CORS, error handlers, and routers. |
+| `main.py` | Creates the FastAPI app. On startup it checks secrets, connects Redis/Postgres, builds the tenant and billing services, and starts background tasks (queue dispatcher, auto-start scheduler, billing lifecycle scheduler, WebSocket listener, session reconciler). Also adds CORS, error handlers, and routers. |
 | `Dockerfile` | Builds the production backend image. Runs as the non-root `bouncer` user, exposes port `8000` by default, uses Render's `$PORT` when present, and checks `/health`. |
 | `requirements.txt` | List of Python packages installed in the Docker image. |
 | `.env.example` | Template for environment variables. Copy it to `.env` for local use. Never commit real `.env` files. |
@@ -41,8 +41,9 @@ This guide explains the backend files, the API endpoints, and the technology cho
 
 | File | What it does |
 |---|---|
-| `config.py` | Reads environment variables (secrets, Redis/DB URLs, Supabase settings, proxy settings). Also validates production secrets and normalizes `DATABASE_URL` to use `asyncpg`. |
-| `schemas.py` | Pydantic request models for login, join, client configuration, and admin operations. Also validates client/event IDs, URLs, and normalized origins. |
+| `config.py` | Reads environment variables (secrets, Redis/DB URLs, Supabase Auth/Storage settings, Resend email settings, manual payment instructions, proxy settings). Also validates production secrets and normalizes `DATABASE_URL` to use `asyncpg`. |
+| `schemas.py` | Pydantic request models for login, join, client configuration, admin operations, and manual billing (checkout details, payment approval/rejection, plan change, extension). Also validates client/event IDs, URLs, and normalized origins. |
+| `plans.py` | Catalog of monthly plans (Digital Dam, Bot Shield, Fair Drop, Complete Protection) with MYR prices, USD estimates, included tiers, and the 30-day period / 3-day grace constants. |
 | `origins.py` | Validates and canonicalizes `allowed_origins` as explicit origins only (`scheme://host[:port]`, no paths, queries, wildcards, or credentials). |
 | `utils.py` | Small helpers: safe bool/float/int parsing and `normalize_database_url`. |
 | `client_config.py` | Typed helpers to read a client's config: tenant secrets, suspension check, process rate, pre-auth window, auto-start flag, and live status. |
@@ -64,13 +65,16 @@ This guide explains the backend files, the API endpoints, and the technology cho
 
 | File | What it does |
 |---|---|
-| `models.py` | SQLAlchemy tables: `clients`, `client_tiers`, `client_credentials`, `drops`, and `audit_log`. |
+| `models.py` | SQLAlchemy tables: `clients`, `client_tiers`, `client_credentials`, `drops`, `audit_log`, and billing (`billing_subscriptions`, `billing_payments`, `billing_events`). |
 | `session.py` | Creates the async SQLAlchemy engine. Handles connection pooling and automatically switches to `NullPool` + disabled statement cache for Supabase transaction pooler URLs (`:6543`). |
-| `migrations/env.py` | Alembic's async migration runner. Reuses the app's database connection settings so pooler URLs work during migrations. |
+| `migrations/env.py` | Alembic's async migration runner. Reuses the app's database connection settings so pooler URLs work during migrations, and retries transient connection resets. |
+| `migration_retry.py` | Bounded exponential-backoff retry wrapper for transient database connection errors during migrations. |
 | `migrations/script.py.mako` | Template used by Alembic when generating new migration files. |
 | `migrations/versions/0001_initial_tenant_registry.py` | Creates the initial registry tables. |
 | `migrations/versions/0002_event_namespacing.py` | Adds event IDs to drops, token versioning, and updated unique keys. |
 | `migrations/versions/0003_registry_rls_lockdown.py` | Enables Row Level Security with no public policies and revokes `anon`/`authenticated` access to registry tables. |
+| `migrations/versions/0004_lock_down_alembic_version.py` | Enables RLS on `alembic_version` and revokes `anon`/`authenticated` access. |
+| `migrations/versions/0005_manual_subscriptions.py` | Creates `billing_subscriptions`, `billing_payments`, and `billing_events`, with RLS enabled and public grants revoked. |
 
 ### `middleware/` — checks that run before endpoints
 
@@ -88,6 +92,9 @@ This guide explains the backend files, the API endpoints, and the technology cho
 | `postgres.py` | Real durable repository backed by PostgreSQL/Supabase. |
 | `memory.py` | In-memory repository used by tests so they do not need a real database. |
 | `redis_backend.py` | Legacy/demo repository that stores tenant config in Redis hashes when no database is configured. Not durable. |
+| `billing_base.py` | Billing repository interface and shared errors (`BillingNotFoundError`, `BillingConflictError`). |
+| `billing_postgres.py` | Durable Postgres/Supabase repository for subscriptions, payments, and billing events. |
+| `billing_memory.py` | In-memory billing repository used by tests and the Redis-only demo fallback. |
 
 ### `routers/` — API endpoints
 
@@ -96,8 +103,10 @@ This guide explains the backend files, the API endpoints, and the technology cho
 | `shopper_auth.py` | Visitor login and fast-pass issuance (`POST /login`). The file name is kept for compatibility; docs use "visitor". |
 | `queue.py` | Main visitor entrance (`POST /join`), applying Tier 2 WAF, Tier 3 lottery/intent checks, and Tier 1 queue placement. |
 | `waiting_room.py` | WebSocket endpoint that sends live queue positions, pings, and entry tickets. |
-| `admin.py` | Admin-only platform management: login, metrics, client provisioning, tiers, secrets, audit, and Go-Live. |
-| `client.py` | Store-owner dashboard endpoints: login, drop config, credentials, Go-Live, queue flush, and metrics. |
+| `admin.py` | Admin-only platform management: login, metrics (including billing counters), client provisioning, tiers, secrets, audit, and Go-Live. |
+| `admin_billing.py` | Admin billing endpoints: payment queue, payment proof download/signed URL, approve/reject, subscription detail, plan change, and manual extension. |
+| `billing.py` | Public account billing endpoints authenticated by Supabase access token: plans, payment instructions, checkout, subscription status, payment proof upload, workspace creation, and payment history. |
+| `client.py` | Store-owner dashboard endpoints: login, drop config, credentials, Go-Live, queue flush, metrics, subscription, payments, and renewal proof submission. Billing endpoints keep working for suspended tenants; normal dashboard login and endpoints stay blocked while suspended. |
 | `ops.py` | Operational endpoints: `/health`, `/metrics`, and `/tickets/redeem`. |
 
 ### `services/` — background and business logic
@@ -106,14 +115,19 @@ This guide explains the backend files, the API endpoints, and the technology cho
 |---|---|
 | `tenant_service.py` | Main business-layer service: reads/writes durable clients, updates Redis cache/projection, rotates secrets, manages audit records, and seeds the demo client when in demo mode. |
 | `tenant_context.py` | Gets or creates the request-scoped `TenantService` stored on the FastAPI app state. |
-| `admission.py` | Replica-safe batch admission using a Redis Lua sliding window, so `process_rate` is shared across all backend replicas. |
-| `worker.py` | Background dispatcher that checks every client/event queue in small ticks and releases visitors at the configured rate. It signs entry tickets and broadcasts progress. |
+| `admission.py` | Replica-safe batch admission using a Redis Lua sliding window, so `process_rate` is shared across all backend replicas. Also releases window slots for undelivered sessions. |
+| `worker.py` | Background dispatcher that checks every client/event queue in small ticks and releases visitors at the configured rate. Ticket delivery failures requeue the failed and remaining sessions in order; expired sessions are skipped. |
 | `scheduler.py` | Computes drop stage (`Idle`, `Scheduled`, `Pre-Auth Open`, etc.) and automatically triggers Go-Live for scheduled drops when the start time arrives. |
-| `shuffle.py` | Implements the Grand Shuffle for Tier 3: locks Go-Live, randomly shuffles the holding pool, moves users into `auth_queue` and updates their session lane so the waiting room can reconnect, then broadcasts the lane transition. |
-| `tickets.py` | Signs and publishes entry tickets with the tenant's secret, and redeems tickets exactly once using a Redis nonce (`jti`). |
-| `sessions.py` | Tracks active WebSocket sessions with heartbeat timestamps and cleans up dead sessions in the background. |
+| `holding_pool.py` | Atomic Redis Lua join for Tier 3 pre-drop holding pools: checks the live flag, adds the visitor to the pool, and writes the full session hash with TTL in one operation. |
+| `shuffle.py` | Implements the Grand Shuffle for Tier 3: locks Go-Live, sets the live flag before draining, randomly shuffles and queues valid holding-pool members in batches, updates session lanes so the waiting room can reconnect, skips expired sessions, and resumes partially drained pools on retry. |
+| `tickets.py` | Signs and publishes entry tickets with the tenant's secret, and redeems tickets exactly once using a Redis nonce (`jti`). Refuses sessions with missing tenant metadata. |
+| `sessions.py` | Tracks active WebSocket sessions with heartbeat timestamps, refreshes session hash TTLs on live connections, and cleans up dead sessions in the background. |
 | `connection_manager.py` | Manages live WebSocket connections and listens to Redis pub/sub so queue updates reach the right waiting rooms. |
 | `heartbeat.py` | Writes worker liveness heartbeats to Redis so `/health` can report whether a dispatcher is running. |
+| `billing.py` | Manual subscription lifecycle: checkout reservation, payment proof validation, admin approve/reject, one-time workspace creation, renewal approvals, plan changes, manual extensions, reminder/grace/suspension scheduler, and client/admin serializers. |
+| `billing_context.py` | Gets or creates the request-scoped `BillingService` stored on the FastAPI app state. |
+| `payment_storage.py` | Stores payment proof files in the private Supabase Storage bucket (or a gitignored local folder in demo mode) and returns signed URLs/bytes for admin review. |
+| `email.py` | Sends billing emails through Resend (proof received, approval, rejection, reminders, grace, suspension, plan change, extension). Logs and skips delivery when Resend is not configured. |
 
 > Each folder also has an `__init__.py` file. These are empty package markers that help Python import modules from that folder.
 
@@ -137,8 +151,10 @@ This guide explains the backend files, the API endpoints, and the technology cho
 | `test_db_session.py` | Pooler detection, connection pool settings, and database URL normalization. |
 | `test_scaling.py` | Shared admission rate, session expiry, JWT key separation, revocation, and proxy trust. |
 | `test_handoff_and_pre_auth.py` | Origin normalization/rejection, Grand Shuffle session lane transition, and client-signed pre-auth assertion exchange (including rotation grace). |
+| `test_reliability_fixes.py` | Session TTL refresh and fail-closed metadata, worker batch requeue, atomic holding-pool join, Go-Live resume, and intent-token expiry/nonce TTL. |
 | `test_integration_postgres.py` | Optional integration test against a real Postgres database; skipped unless `DATABASE_URL_TEST` is set. |
 | `test_startup.py` | Lifespan port-binding behavior and `/health` starting state when dependencies hang. |
+| `test_billing.py` | Plan catalog, checkout validation, proof upload, admin approval/rejection, one-time workspace creation, reminders, grace/suspension, renewals, plan change, and manual extension. |
 | `load_test.py`, `stress_test.py` | Manual helper scripts for load/stress testing. |
 
 ### `sdk/` — storefront SDKs
@@ -235,6 +251,11 @@ There are three trust directions in Bouncer:
 | `METRICS_TOKEN` | Platform operator | `GET /metrics` | Optional bearer token | Protects the Prometheus metrics endpoint when it is internet-facing. |
 | `REDIS_PASSWORD` | Platform operator / Compose | Redis container and `REDIS_URL` | Environment variable / Compose config | Password for Redis when it requires authentication. |
 | `SUPABASE_JWT_SECRET` | Supabase project (legacy) | `core/supabase_auth.py` | Environment variable; legacy HS256 projects only | Verifies Supabase visitor tokens for older projects. New projects use JWKS instead. |
+| `SUPABASE_SERVICE_ROLE_KEY` | Supabase project | `services/payment_storage.py` | Backend-only environment variable; never expose to browsers | Uploads and reads private payment proof files in Supabase Storage. |
+| `RESEND_API_KEY` | Resend | `services/email.py` | Backend-only environment variable | Sends billing lifecycle and review emails. Without it, emails are logged and skipped. |
+| `EMAIL_FROM` / `EMAIL_REPLY_TO` | Platform operator | `services/email.py` | Environment variable | Sender and optional reply-to address for billing emails. |
+| `PUBLIC_APP_URL` | Platform operator | `services/email.py` | Environment variable | Frontend base URL used in email links (checkout, onboarding, subscription). |
+| Payment instruction vars (`PAYMENT_DUITNOW_*`, `PAYMENT_BANK_*`, `PAYMENT_SUPPORT_EMAIL`) | Platform operator | `services/billing.py` | Environment variables | Manual DuitNow QR/bank transfer instructions returned by billing APIs and shown in checkout/dashboard. |
 
 ### 4.2 Tokens
 
@@ -244,7 +265,7 @@ There are three trust directions in Bouncer:
 | Client dashboard JWT | `POST /client/login` | Client dashboard endpoints | HKDF-derived per-tenant key + `token_version` | 24 hours | Store-owner session. Bumping `token_version` revokes it. |
 | Visitor fast-pass JWT | `POST /login` | `POST /join` | HKDF-derived per-tenant fast-pass key | 48 hours | Proves a visitor already authenticated; bound to one `client_id`. |
 | Pre-auth assertion JWT | The client's backend (SDK helper) | Bouncer `POST /login` | Tenant `secret_key` | Short-lived (SDK default 300s); `aud="bouncer:pre-auth"`, `type="pre_auth_assertion"` | Proves the visitor authenticated at the storefront using any identity system. Exchanged for a fast-pass token. |
-| Pre-cart intent JWT | The client's backend (SDK helper) | Bouncer `/join` (Tier 3 only) | Tenant `secret_key` | Set by the client; Bouncer enforces `exp` | Proves the request came from the client's trusted flow. Requires a single-use `jti`. |
+| Pre-cart intent JWT | The client's backend (SDK helper) | Bouncer `/join` (Tier 3 only) | Tenant `secret_key` | Required `exp`, max 15 minutes (900s) from server time | Proves the request came from the client's trusted flow. Requires a single-use `jti`; its Redis nonce lives until the token expires. |
 | Entry ticket JWT | Bouncer worker or direct-admit path | Client checkout or `POST /tickets/redeem` | Tenant `secret_key` | 5 minutes | Proof that the visitor cleared the queue and may proceed. Contains a single-use `jti`. |
 | Supabase access token (optional) | Supabase Auth | Bouncer `POST /login` | Supabase JWKS (preferred) or legacy HS256 secret | Supabase session | Alternative visitor identity provider. Bouncer reads the `sub` and optional email, and stores no visitor PII. |
 | Ticket redemption nonce (`jti`) | Bouncer redemption | Redis `SET NX` | Redis key, not a JWT | Until the ticket expires | Replay defence: the same ticket can only be redeemed once. |
@@ -280,6 +301,11 @@ There are three trust directions in Bouncer:
 | **Pre-auth assertion** | A short-lived tenant-signed JWT proving the visitor authenticated at the client's storefront. Exchanged at `/login` for a fast pass. |
 | **Handoff** | The signed waiting-room URL parameters (assertion/fast pass, Tier 3 intent, event, return URL) that connect a storefront to Bouncer. |
 | **Tier** | A subscription feature set: Tier 1 queue, Tier 2 WAF, Tier 3 intent/lottery. Tiers are additive. |
+| **Plan** | A monthly commercial package (Digital Dam RM59, Bot Shield RM79, Fair Drop RM99, Complete Protection RM189) that maps to a tier combination. |
+| **Subscription** | The durable billing record linking a Supabase account to a plan and (after workspace creation) a tenant `client_id`. Statuses: `pending_payment`, `pending_review`, `approved`, `active`, `grace`, `suspended`, `rejected`. |
+| **Payment proof** | An uploaded receipt image/PDF submitted by the account for manual admin review. Stored privately, never exposed publicly. |
+| **Grace period** | Three extra days after `current_period_end` before the subscription is suspended automatically. Reminder emails are sent 3 days and 1 day before period end. |
+| **Workspace** | The tenant created from an approved subscription when the account clicks **Create workspace**. The plaintext secret is returned only once. |
 
 ---
 
@@ -315,6 +341,20 @@ A storefront redirects the visitor to the waiting room with query parameters:
 
 The waiting room strips these secret parameters from the address bar immediately, exchanges the assertion if needed, calls `/join`, and reconnects its WebSocket to `auth_queue` when Tier 3 Go-Live announces the lane transition. The `sdk/` helpers build this URL/handoff for you; see `sdk/README.md`.
 
+### Public Billing Endpoints (`/billing`)
+
+Account billing requires a Supabase access token (`Authorization: Bearer <supabase_access_token>`). Preview mode in the frontend is local-only and never calls these endpoints.
+
+| Method & Path | What it does | How to use it |
+|---|---|---|
+| `GET /billing/plans` | Lists monthly plans, MYR prices, USD estimates, period days, and grace days. | `curl $API/billing/plans` |
+| `GET /billing/payment-instructions` | Returns manual DuitNow QR/bank transfer instructions and support email. | `curl $API/billing/payment-instructions` |
+| `POST /billing/checkout` | Creates or updates the account's pending subscription with plan and client details. Reserves `client_id` while pending/approved. | Body: `{"plan_id":"tier1","details":{"organization_name":"Store","client_id":"org_store","contact_name":"Owner","phone":"+60...","website":"https://store.example","redirect_url":"https://store.example/checkout","allowed_origins":"https://store.example","auto_start":false,"process_rate":30,"pre_auth_window_hours":24}}` |
+| `GET /billing/subscription` | Returns the account's subscription, payments, payment instructions, and `pending_payment` flag. Optional `?subscription_id=...`. | `curl $API/billing/subscription -H "Authorization: Bearer <supabase_token>"` |
+| `POST /billing/subscription/{subscription_id}/payment-proof` | Uploads a proof file (`proof_file`, PDF/PNG/JPEG/WebP up to 5 MB) plus `method` (`duitnow_qr`/`bank_transfer`), `reference`, and `notes`. Moves a new subscription to `pending_review`; for active/grace/suspended subscriptions creates a pending renewal payment. | Multipart form upload with Supabase bearer token. |
+| `POST /billing/subscription/{subscription_id}/create-workspace` | Creates the tenant after admin approval, returns the one-time plaintext `secret_key`, and activates the subscription for 30 days. Refused before approval or on a second call. | `curl -X POST $API/billing/subscription/<id>/create-workspace -H "Authorization: Bearer <supabase_token>"` |
+| `GET /billing/subscription/{subscription_id}/payments` | Lists payment history for one subscription owned by the account. | `curl $API/billing/subscription/<id>/payments -H "Authorization: Bearer <supabase_token>"` |
+
 ### Admin Endpoints (`/admin`)
 
 Log in first at `POST /admin/login`, then send `Authorization: Bearer <admin_token>` on every other admin endpoint.
@@ -333,6 +373,15 @@ Log in first at `POST /admin/login`, then send `Authorization: Bearer <admin_tok
 | `GET /admin/clients/{client_id}/audit` | Lists recent audit log entries for a client. Optional `limit` from 1 to 200 (default 50). | `curl "$API/admin/clients/org_shop/audit?limit=20" -H "Authorization: Bearer $ADMIN_TOKEN"` |
 | `POST /admin/clients/{client_id}/go-live` | Runs the Grand Shuffle / Go-Live for the client's active event (or `?event_id=...`). | `curl -X POST "$API/admin/clients/org_shop/go-live?event_id=default" -H "Authorization: Bearer $ADMIN_TOKEN"` |
 | `POST /admin/clients/{client_id}/events/{event_id}/go-live` | Same Grand Shuffle, with the event written in the path. | `curl -X POST $API/admin/clients/org_shop/events/default/go-live -H "Authorization: Bearer $ADMIN_TOKEN"` |
+| `GET /admin/payments` | Lists manual payment submissions with status counts. Optional `?status=pending_review|approved|rejected`. | `curl "$API/admin/payments?status=pending_review" -H "Authorization: Bearer $ADMIN_TOKEN"` |
+| `GET /admin/payments/{payment_id}/proof` | Streams the uploaded proof bytes for admin preview/download (`inline`, `no-store`). | `curl $API/admin/payments/<payment_id>/proof -H "Authorization: Bearer $ADMIN_TOKEN"` |
+| `GET /admin/payments/{payment_id}/proof-url` | Returns a short-lived signed proof URL when Supabase Storage is configured. | `curl $API/admin/payments/<payment_id>/proof-url -H "Authorization: Bearer $ADMIN_TOKEN"` |
+| `POST /admin/payments/{payment_id}/approve` | Marks a pending payment approved. First payment moves the subscription to `approved`; renewal extends the period by 30 days, reactivates the tenant, and clears reminder flags. Optional `{"notes":"..."}`. | `curl -X POST $API/admin/payments/<payment_id>/approve -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" -d '{"notes":"Verified"}'` |
+| `POST /admin/payments/{payment_id}/reject` | Rejects a pending payment with a required `reason` and emails the account. Renewal rejection leaves the current subscription status unchanged. | `curl -X POST $API/admin/payments/<payment_id>/reject -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" -d '{"reason":"Amount mismatch"}'` |
+| `GET /admin/subscriptions` | Lists all billing subscriptions with organization/account/status/plan data. | `curl $API/admin/subscriptions -H "Authorization: Bearer $ADMIN_TOKEN"` |
+| `GET /admin/subscriptions/{subscription_id}` | Returns one subscription with details, payments, billing events, and linked client/workspace. | `curl $API/admin/subscriptions/<id> -H "Authorization: Bearer $ADMIN_TOKEN"` |
+| `PATCH /admin/subscriptions/{subscription_id}/plan` | Changes the subscription plan, updates linked tenant tiers, price, and emails the account. | Body: `{"plan_id":"complete"}`. Use `-X PATCH` with admin token. |
+| `POST /admin/subscriptions/{subscription_id}/extend` | Manually extends the subscription period (default 30 days from `max(now, current_period_end)`), reactivates suspended clients, and records an event. | `curl -X POST $API/admin/subscriptions/<id>/extend -H "Authorization: Bearer $ADMIN_TOKEN" -H "Content-Type: application/json" -d '{"days":30}'` |
 
 ### Client Dashboard Endpoints (`/client`)
 
@@ -347,3 +396,6 @@ Log in with the client's `client_id` and `secret_key` first, then send `Authoriz
 | `POST /client/go-live` | Starts the client's own drop (Grand Shuffle for Tier 3) for the active or given event. | `curl -X POST "$API/client/go-live?event_id=default" -H "Authorization: Bearer $CLIENT_TOKEN"` |
 | `POST /client/flush/{lane}` | Clears only this client's own queue or holding pool. Valid lanes: `auth_queue`, `fast_lane`, `holding_pool`. | `curl -X POST "$API/client/flush/auth_queue?event_id=default" -H "Authorization: Bearer $CLIENT_TOKEN"` |
 | `GET /client/metrics` | Live drop metrics: holding pool count, auth queue, fast lane, rejected bots, admitted users, active sessions, live status, and drop stage. | `curl $API/client/metrics -H "Authorization: Bearer $CLIENT_TOKEN"` |
+| `GET /client/subscription` | Returns the client's subscription, plan, current period, grace deadline, days remaining, pending payment flag, payment instructions, and linked payments. Works for suspended tenants with a valid client token. | `curl $API/client/subscription -H "Authorization: Bearer $CLIENT_TOKEN"` |
+| `GET /client/payments` | Lists payment history for the client's subscription. Works for suspended tenants with a valid client token. | `curl $API/client/payments -H "Authorization: Bearer $CLIENT_TOKEN"` |
+| `POST /client/subscription/payments` | Submits a renewal payment proof for the client's subscription (`method`, `reference`, `notes`, `proof_file`). Works for active, grace, and suspended tenants with a valid client token. | Multipart form upload with client bearer token. |

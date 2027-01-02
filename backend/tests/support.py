@@ -221,7 +221,21 @@ class FakeRedis:
         return len(stale)
 
     async def eval(self, script, numkeys, *args):
-        """Minimal stand-in for the admission Lua script (sliding window + LPOP)."""
+        """Minimal stand-in for the admission and holding-pool Lua scripts."""
+        if "BQ_HOLDING_JOIN" in script:
+            active_key, pool_key, session_key = (str(value) for value in args[:3])
+            session_id = str(args[3])
+            ttl = int(args[4])
+            if active_key in self.kv:
+                return 0
+            self.sets.setdefault(pool_key, set()).add(session_id)
+            target = self.hashes.setdefault(session_key, {})
+            fields = args[5:]
+            for index in range(0, len(fields), 2):
+                target[str(fields[index])] = str(fields[index + 1])
+            self.expirations[session_key] = ttl
+            return 1
+
         window_key, queue_key = args[0], args[1]
         now, window, capacity, max_out = (float(value) for value in args[2:6])
 

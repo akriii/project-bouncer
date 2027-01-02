@@ -23,7 +23,7 @@ class ConnectionManager:
         session_id: str,
         websocket: WebSocket,
         lane: str,
-        client_id: str = "default_client",
+        client_id: str,
         event_id: str = keys.EVENT_DEFAULT,
     ):
         await websocket.accept()
@@ -35,26 +35,28 @@ class ConnectionManager:
         }
         # Liveness is a heartbeat score, not a set membership: a crashed replica
         # can no longer leave permanent ghost shoppers in the dashboards.
-        await sessions.heartbeat(self.redis, client_id, session_id)
+        await sessions.refresh_session(self.redis, client_id, session_id)
 
     async def touch(self, session_id: str):
-        """Refresh a connection's heartbeat while the socket stays open."""
+        """Refresh a connection's heartbeat and session hash TTL while open."""
         conn = self.active_connections.get(session_id)
-        if conn:
-            await sessions.heartbeat(self.redis, conn.get("client_id", "default_client"), session_id)
+        client_id = conn.get("client_id") if conn else None
+        if conn and client_id:
+            await sessions.refresh_session(self.redis, client_id, session_id)
 
     async def disconnect(self, session_id: str, websocket=None):
-        client_id = "default_client"
         conn = self.active_connections.get(session_id)
+        client_id = None
         if conn is not None:
             # A lane transition closes the old socket and immediately opens a
             # new one for the same session. The old handler must not evict the
             # replacement connection when its close event arrives.
             if websocket is not None and conn.get("ws") is not websocket:
                 return
-            client_id = conn.get("client_id", "default_client")
+            client_id = conn.get("client_id")
             del self.active_connections[session_id]
-        await sessions.forget(self.redis, client_id, session_id)
+        if client_id:
+            await sessions.forget(self.redis, client_id, session_id)
 
     async def listen_to_redis(self):
         """Fan out Redis pub/sub messages to connected WebSockets.

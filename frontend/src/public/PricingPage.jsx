@@ -86,38 +86,33 @@ function PlanCard({ plan, selected, busy, onChoose }) {
             highlighted ? "text-subtle" : "text-paper-subtle"
           )}
         >
-          Monthly price
+          Monthly price (MYR)
         </p>
-        {plan.price == null ? (
-          <>
-            <p
-              className={cx(
-                "mt-1.5 text-2xl font-black tracking-tight",
-                highlighted ? "text-ink" : "text-paper-ink"
-              )}
-            >
-              Coming soon
-            </p>
-            <p
-              className={cx(
-                "mt-1 text-xs leading-relaxed",
-                highlighted ? "text-subtle" : "text-paper-subtle"
-              )}
-            >
-              Final pricing will be published here.
-            </p>
-          </>
-        ) : (
-          <p
-            className={cx(
-              "mt-1.5 text-3xl font-black tracking-tight",
-              highlighted ? "text-ink" : "text-paper-ink"
-            )}
-          >
-            ${plan.price}
-            <span className="ml-1 text-sm font-semibold opacity-70">/ month</span>
-          </p>
-        )}
+        <p
+          className={cx(
+            "mt-1.5 text-3xl font-black tracking-tight",
+            highlighted ? "text-ink" : "text-paper-ink"
+          )}
+        >
+          RM{plan.priceMyr}
+          <span className="ml-1 text-sm font-semibold opacity-70">/ month</span>
+        </p>
+        <p
+          className={cx(
+            "mt-1 text-xs font-semibold",
+            highlighted ? "text-subtle" : "text-paper-subtle"
+          )}
+        >
+          ≈ USD {plan.usdEstimate} estimate per month
+        </p>
+        <p
+          className={cx(
+            "mt-1 text-[11px] leading-relaxed",
+            highlighted ? "text-subtle" : "text-paper-subtle"
+          )}
+        >
+          Charged in MYR. USD is only a reference estimate.
+        </p>
       </div>
 
       <ul className="relative mt-6 flex-1 space-y-3">
@@ -263,8 +258,9 @@ export default function PricingPage() {
               <span className="text-accent">Choose your layers when you are ready.</span>
             </h1>
             <p className="mt-6 max-w-2xl text-base leading-relaxed text-muted sm:text-lg">
-              Compare every tier before creating an account. Prices are being finalized, so each
-              plan shows a clear placeholder until the numbers are published.
+              Simple monthly plans in Malaysian Ringgit. US dollar amounts are small estimates for
+              reference only. Pay by DuitNow QR or bank transfer, upload your receipt, and get
+              access once our team approves it.
             </p>
             <div className="mt-7 flex flex-wrap items-center gap-x-6 gap-y-2.5 text-sm text-muted">
               <span className="inline-flex items-center gap-2">
@@ -274,7 +270,7 @@ export default function PricingPage() {
                 <CheckIcon className="h-4 w-4 text-live" /> Tiers work alone or together
               </span>
               <span className="inline-flex items-center gap-2">
-                <CheckIcon className="h-4 w-4 text-live" /> Preview checkout today
+                <CheckIcon className="h-4 w-4 text-live" /> Monthly billing in MYR
               </span>
             </div>
           </div>
@@ -284,10 +280,13 @@ export default function PricingPage() {
       <Section tone="light" className="pt-14 sm:pt-16 lg:pt-20">
         <div className="mb-8 flex flex-col gap-4 rounded-2xl border border-brand/25 bg-brand-soft px-5 py-4 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <p className="text-sm font-bold text-paper-ink">Prices are coming soon.</p>
+            <p className="text-sm font-bold text-paper-ink">
+              Monthly plans in MYR with manual payment review.
+            </p>
             <p className="mt-1 text-sm leading-relaxed text-paper-muted">
-              You can choose a plan now to preview the checkout, payment status, and onboarding
-              screens. No money is charged.
+              After choosing a plan, sign in to enter your organization and drop details. Payments
+              are made by DuitNow QR or bank transfer, and the workspace opens once your proof is
+              approved.
             </p>
           </div>
           {user ? (
@@ -319,11 +318,13 @@ export default function PricingPage() {
               Selected plan: <strong className="text-paper-ink">{PLAN_BY_ID[selectedPlanId].name}</strong>
             </p>
             <LinkButton
-              href={accountState.paymentStatus === "paid" ? "/onboarding" : "/checkout"}
+              href={
+                user?.preview && accountState.paymentStatus === "paid" ? "/onboarding" : "/checkout"
+              }
               variant="primaryLight"
               size="sm"
             >
-              {accountState.paymentStatus === "paid"
+              {user?.preview && accountState.paymentStatus === "paid"
                 ? "Continue to onboarding"
                 : "Continue to checkout"}
             </LinkButton>
@@ -397,11 +398,11 @@ export default function PricingPage() {
         <div className="relative mx-auto flex max-w-4xl flex-col items-center px-5 text-center sm:px-8">
           <BouncerMark className="h-11 w-11 text-accent" />
           <h2 className="mt-5 text-3xl font-black tracking-[-0.04em] text-ink sm:text-4xl">
-            Pick a plan and preview your setup.
+            Pick a plan and start checkout.
           </h2>
           <p className="mt-4 max-w-xl text-base leading-relaxed text-muted">
-            Create an account with Google or an email magic link, then choose your first layer of
-            protection.
+            Create an account with Google or an email magic link, choose your first layer of
+            protection, and submit your payment proof.
           </p>
           <div className="mt-8 flex flex-wrap justify-center gap-3">
             <LinkButton href="/signup" variant="primaryDark" size="lg">

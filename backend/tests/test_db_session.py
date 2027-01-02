@@ -76,6 +76,71 @@ class TestPoolConfig(unittest.TestCase):
         self.assertIs(config["engine_kwargs"]["poolclass"], NullPool)
 
 
+class TestMigrationRetry(unittest.IsolatedAsyncioTestCase):
+    def _operational_error(self):
+        from sqlalchemy.exc import OperationalError
+
+        return OperationalError(
+            "connection", {}, Exception("connection was closed in the middle of operation")
+        )
+
+    async def test_transient_connection_reset_is_retried(self):
+        from db.migration_retry import run_with_retry
+
+        attempts = []
+        delays = []
+
+        async def operation():
+            attempts.append(1)
+            if len(attempts) < 3:
+                raise self._operational_error()
+            return "ok"
+
+        async def fake_sleep(delay):
+            delays.append(delay)
+
+        result = await run_with_retry(
+            operation, max_attempts=3, base_delay=1.0, sleep=fake_sleep
+        )
+        self.assertEqual(result, "ok")
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(delays, [1.0, 2.0])
+
+    async def test_non_transient_error_is_not_retried(self):
+        from db.migration_retry import run_with_retry
+
+        attempts = []
+
+        async def operation():
+            attempts.append(1)
+            raise ValueError("invalid SQL")
+
+        with self.assertRaises(ValueError):
+            await run_with_retry(operation, max_attempts=3, base_delay=0)
+        self.assertEqual(len(attempts), 1)
+
+    async def test_retry_gives_up_after_max_attempts(self):
+        from sqlalchemy.exc import OperationalError
+        from db.migration_retry import run_with_retry
+
+        attempts = []
+        delays = []
+
+        async def operation():
+            attempts.append(1)
+            raise self._operational_error()
+
+        async def fake_sleep(delay):
+            delays.append(delay)
+
+        with self.assertRaises(OperationalError):
+            await run_with_retry(
+                operation, max_attempts=3, base_delay=1.0, sleep=fake_sleep
+            )
+        self.assertEqual(len(attempts), 3)
+        self.assertEqual(delays, [1.0, 2.0])
+
+
 class TestEngineCreation(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         await session.dispose()

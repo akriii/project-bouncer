@@ -96,7 +96,14 @@ export function setSelectedPlan(user, planId) {
   return all[key];
 }
 
+export function isPreviewAccount(user) {
+  return Boolean(user?.preview);
+}
+
 export function approvePreviewPayment(user, planId) {
+  if (!isPreviewAccount(user)) {
+    throw new Error("Preview payment approval is only available in local preview mode.");
+  }
   const resolved = resolvePlanId(planId) || getAccountState(user).planId;
   if (!user || !resolved) return getAccountState(user);
   const all = readAll();
@@ -112,6 +119,9 @@ export function approvePreviewPayment(user, planId) {
 }
 
 export function saveOnboardingAndCreateCredentials(user, form, planId) {
+  if (!isPreviewAccount(user)) {
+    throw new Error("Preview onboarding is only available in local preview mode.");
+  }
   const resolved = resolvePlanId(planId) || getAccountState(user).planId;
   if (!user || !resolved) {
     throw new Error("Choose a plan before creating your workspace.");
@@ -145,6 +155,9 @@ export function resetAccountFlow(user) {
  */
 export function nextStepForAccount(user) {
   const state = getAccountState(user);
+  if (!isPreviewAccount(user)) {
+    return state.planId ? "/checkout" : "/pricing";
+  }
   if (state.onboardingComplete) return "/dashboard";
   if (state.paymentStatus === "paid") return "/onboarding";
   if (state.planId) return "/checkout";
@@ -167,7 +180,11 @@ export function useAccountState(user) {
   return getAccountState(user);
 }
 
-export function continuationFor(accountState) {
+export function continuationFor(accountState, user = null) {
+  if (user && !isPreviewAccount(user)) {
+    if (accountState.planId) return { href: "/checkout", label: "Continue to checkout" };
+    return { href: "/pricing", label: "Choose a plan" };
+  }
   if (accountState.onboardingComplete) return { href: "/dashboard", label: "Open dashboard" };
   if (accountState.paymentStatus === "paid") {
     return { href: "/onboarding", label: "Continue onboarding" };

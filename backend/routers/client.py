@@ -2,7 +2,7 @@ import logging
 import secrets
 from typing import Optional
 
-from fastapi import APIRouter, Depends, Request, HTTPException, Query
+from fastapi import APIRouter, Depends, File, Form, Request, HTTPException, Query, UploadFile
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 import jwt
 
@@ -15,6 +15,7 @@ from core.client_config import (
     pre_auth_window_hours,
     process_rate,
 )
+from core import config as cfg
 from core.config import VALID_LANES
 from core.crypto import secret_prefix
 from core.events import event_ids_from_config
@@ -25,6 +26,8 @@ from core.schemas import ClientLoginRequest, ClientConfigUpdateRequest
 from middleware.bot_protection import resolve_client_ip
 from middleware.rate_limit import enforce_login_rate_limit
 from services import sessions
+from services.billing import BillingError
+from services.billing_context import get_billing_service
 from services.scheduler import compute_drop_stage
 from services.shuffle import execute_grand_shuffle
 from services.tenant_context import get_tenant_service
@@ -68,6 +71,34 @@ async def require_client(
     if int(payload.get("ver") or 1) != current_version:
         raise HTTPException(status_code=401, detail="Client session has been revoked")
 
+    return payload
+
+
+async def require_client_billing(
+    request: Request,
+    credentials: HTTPAuthorizationCredentials = Depends(security),
+) -> dict:
+    """Client session for subscription billing.
+
+    A suspended tenant must still be able to inspect its subscription and
+    submit a renewal proof, so this dependency deliberately does not reject
+    suspended accounts. Every other dashboard endpoint keeps ``require_client``.
+    """
+    try:
+        payload = decode_client_token(credentials.credentials)
+    except jwt.PyJWTError:
+        raise HTTPException(status_code=401, detail="Invalid or expired client session")
+
+    client_id = payload.get("client_id")
+    if not client_id:
+        raise HTTPException(status_code=403, detail="Forbidden: Client credentials required")
+
+    cfg_row = await get_tenant_service(request).get_config(client_id)
+    if cfg_row is None:
+        raise HTTPException(status_code=403, detail="Client not found")
+    current_version = int(cfg_row.get("token_version") or 1)
+    if int(payload.get("ver") or 1) != current_version:
+        raise HTTPException(status_code=401, detail="Client session has been revoked")
     return payload
 
 
@@ -268,3 +299,49 @@ async def get_client_metrics(request: Request, client_data: dict = Depends(requi
         "pre_auth_window_hours": stage_info["pre_auth_window_hours"],
         "pre_auth_opens_at": stage_info["pre_auth_opens_at"],
     }
+
+
+@router.get("/subscription")
+async def get_client_subscription(
+    request: Request, client_data: dict = Depends(require_client_billing)
+):
+    client_id = client_data["client_id"]
+    return await get_billing_service(request).get_client_subscription(client_id)
+
+
+@router.get("/payments")
+async def get_client_payments(
+    request: Request, client_data: dict = Depends(require_client_billing)
+):
+    client_id = client_data["client_id"]
+    payments = await get_billing_service(request).get_client_payments(client_id)
+    return {"payments": payments}
+
+
+@router.post("/subscription/payments")
+async def submit_client_renewal_payment(
+    request: Request,
+    method: str = Form(...),
+    reference: str = Form(default=""),
+    notes: str = Form(default=""),
+    proof_file: UploadFile = File(...),
+    client_data: dict = Depends(require_client_billing),
+):
+    client_id = client_data["client_id"]
+    service = get_billing_service(request)
+    try:
+        data = await proof_file.read(cfg.PAYMENT_PROOF_MAX_BYTES + 1)
+    finally:
+        await proof_file.close()
+    try:
+        return await service.submit_payment_proof(
+            client_id=client_id,
+            method=method,
+            reference=reference,
+            notes=notes,
+            file_name=proof_file.filename or "",
+            content_type=proof_file.content_type or "",
+            data=data,
+        )
+    except BillingError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=exc.detail) from exc

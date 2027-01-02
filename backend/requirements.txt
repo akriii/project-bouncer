@@ -8,3 +8,5 @@ sqlalchemy[asyncio]>=2.0
 asyncpg
 alembic
 cryptography
+python-multipart
+httpx

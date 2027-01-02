@@ -92,3 +92,19 @@ async def admit_batch(
     if not result:
         return []
     return [_decode(item) for item in result]
+
+
+async def release_admitted(redis_client, window_key: str, session_ids: list[str]) -> int:
+    """Return reserved window slots for sessions that were not delivered.
+
+    ``admit_batch`` removes sessions from the queue atomically with occupying
+    the sliding window. If ticket issuance fails or the session expired, those
+    slots must be released so the failure does not throttle every other visitor.
+    """
+    if not session_ids:
+        return 0
+    try:
+        return int(await redis_client.zrem(window_key, *session_ids))
+    except Exception as exc:
+        logger.warning("Failed to release admission slots for %s: %s", window_key, exc)
+        return 0

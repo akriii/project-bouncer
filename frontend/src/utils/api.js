@@ -25,17 +25,20 @@ function extractDetail(data, fallback) {
   return fallback;
 }
 
-export async function apiRequest(path, { method = "GET", token, body, signal } = {}) {
+export async function apiRequest(path, { method = "GET", token, body, formData, signal } = {}) {
   const headers = {};
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (token) headers.Authorization = `Bearer ${token}`;
+
+  const requestBody =
+    formData !== undefined ? formData : body === undefined ? undefined : JSON.stringify(body);
 
   let response;
   try {
     response = await fetch(`${API_BASE}${path}`, {
       method,
       headers,
-      body: body === undefined ? undefined : JSON.stringify(body),
+      body: requestBody,
       signal,
     });
   } catch (error) {
@@ -65,4 +68,42 @@ export async function apiRequest(path, { method = "GET", token, body, signal } =
   }
 
   return data;
+}
+
+export async function apiFetchBlob(path, { token, signal } = {}) {
+  const headers = {};
+  if (token) headers.Authorization = `Bearer ${token}`;
+
+  let response;
+  try {
+    response = await fetch(`${API_BASE}${path}`, { headers, signal });
+  } catch (error) {
+    if (error?.name === "AbortError") throw error;
+    throw new ApiError(
+      "Cannot reach the Bouncer API. Check your connection and that the service is awake.",
+      0
+    );
+  }
+
+  if (!response.ok) {
+    let data = null;
+    const text = await response.text();
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch {
+        data = text;
+      }
+    }
+    throw new ApiError(
+      extractDetail(data, `Request failed (${response.status})`),
+      response.status,
+      data
+    );
+  }
+
+  return {
+    blob: await response.blob(),
+    contentType: response.headers.get("content-type") || "application/octet-stream",
+  };
 }
